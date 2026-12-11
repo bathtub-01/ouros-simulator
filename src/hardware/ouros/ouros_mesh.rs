@@ -1,7 +1,6 @@
 //! Mesh composition: each router local port connects to a PE's NI. The PE
-//! dispatcher implements failure-only random fishing; App traffic remains
-//! externally exposed. No successful stealing, FETCH/PUT, proxy allocation,
-//! or DHeap network injection is implemented.
+//! dispatcher handles successful and failed random fishing. Raw App traffic
+//! remains externally exposed; retry-FETCH is not implemented.
 
 use crate::hardware::noc::network::Network;
 use crate::hw_module::HwModule;
@@ -35,6 +34,11 @@ impl OurosMesh {
         };
         mesh.refresh_ni_router_outputs();
         mesh
+    }
+
+    /// Program completion is independent of idle fellows and their outstanding fish.
+    pub fn done(&self) -> bool {
+        self.pes.iter().any(|pe| pe.core.is_main() && pe.core.done())
     }
 
     fn index(&self, x: usize, y: usize) -> usize {
@@ -151,7 +155,7 @@ mod fishing_mesh_tests {
             heap_img: vec![vec![Atom::Int(0)]],
             comb_img: vec![],
         };
-        ProcessingElement::new((x, 0), &program, 0, 64, 0.0)
+        ProcessingElement::new_with_role((x, 0), &program, 0, 64, 0.0, false)
     }
 
     #[test]
@@ -195,4 +199,110 @@ mod fishing_mesh_tests {
         assert_eq!(mesh.pe(1, 0).fishing.stats.forwarded, 0);
         assert_eq!(mesh.pe(1, 0).fishing.stats.failed_at_target, 1);
     }
+}
+
+#[cfg(test)]
+mod successful_fishing_tests {
+    use super::*;
+    use crate::hardware::ouros::program::{AluOp, Atom, Program, GlobalAddr};
+
+    fn setup(spark: Vec<Atom>) -> OurosMesh {
+        let donor_program = Program {
+            heap_img: vec![vec![Atom::Int(0)], spark, vec![Atom::Int(9)]],
+            comb_img: vec![],
+        };
+        let receiver_program = Program { heap_img: vec![vec![Atom::Int(0)]], comb_img: vec![] };
+        let mut donor = ProcessingElement::new((0, 0), &donor_program, 0, 64, 0.0);
+        donor.fishing.set_enabled(false);
+        // A stale head followed by a real spark, as after GC/reuse.
+        donor.core.spark_pool.input.offer_valid = true;
+        donor.core.spark_pool.input.offer_bits = Atom::Ptr(0, false, false);
+        donor.core.spark_pool.tick().unwrap();
+        donor.core.spark_pool.input.offer_bits = Atom::Ptr(1, false, false);
+        donor.core.spark_pool.tick().unwrap();
+        donor.core.spark_pool.input.offer_valid = false;
+        let receiver = ProcessingElement::new((1, 0), &receiver_program, 0, 64, 0.0);
+        OurosMesh::new(2, 1, vec![donor, receiver])
+    }
+
+    fn transfer(mesh: &mut OurosMesh) -> usize {
+        for _ in 0..512 {
+            mesh.tick().unwrap();
+            if mesh.pe(1, 0).fishing.stats.successes_received == 1 {
+                assert_eq!(mesh.pe(0, 0).fishing.stats.successes_sent, 1);
+                assert_eq!(mesh.pe(0, 0).core.spark_pool.len(), 0);
+                assert!(!mesh.pe(0, 0).core.spark_pool.still_spark(1));
+                assert!(!mesh.pe(1, 0).core.thread_zero_empty());
+                assert!(!mesh.pe(1, 0).fishing.waiting_for_reply());
+                let Atom::FetchMe(GlobalAddr { pe, addr }) = mesh.pe(0, 0).core.dheap.heap_mem.ram[1][0] else {
+                    panic!("source did not become a forwarding proxy");
+                };
+                assert_eq!(pe, (1, 0));
+                assert_eq!(mesh.pe(1, 0).core.remote_count(addr), 1);
+                mesh.pe_mut(1, 0).fishing.set_enabled(false);
+                return addr;
+            }
+        }
+        panic!("no fish success");
+    }
+
+    #[test]
+    fn stolen_closed_redex_runs_to_whnf_on_thread_zero() {
+        let mut mesh = setup(vec![Atom::Prm(AluOp::Add, false), Atom::Int(20), Atom::Int(22)]);
+        let dst = transfer(&mut mesh);
+        for _ in 0..128 {
+            mesh.tick().unwrap();
+            if mesh.pe(1, 0).core.thread_zero_empty() {
+                assert_eq!(mesh.pe(1, 0).core.dheap.heap_mem.ram[dst][0], Atom::Int(42));
+                assert!(!mesh.pe(1, 0).core.done(), "fellows never signal main completion");
+                return;
+            }
+        }
+        panic!("stolen redex did not finish");
+    }
+
+    #[test]
+    fn repeated_child_uses_one_proxy_and_one_incoming_reference() {
+        let mut mesh = setup(vec![Atom::Prm(AluOp::Add, false),
+            Atom::Ptr(2, true, false), Atom::Ptr(2, false, false)]);
+        let dst = transfer(&mut mesh);
+        let node = mesh.pe(1, 0).core.dheap.heap_mem.ram[dst];
+        let Atom::Ptr(local, false, false) = node[1] else { panic!("not a shared local pointer") };
+        assert_eq!(node[2], node[1]);
+        assert_eq!(mesh.pe(1, 0).core.dheap.heap_mem.ram[local][0],
+            Atom::FetchMe(GlobalAddr { pe: (0, 0), addr: 2 }));
+        assert_eq!(mesh.pe(0, 0).core.remote_count(2), 1);
+        // No FETCH yet: a demanding stolen redex parks, rather than trying
+        // to reduce a remote address as a local App.
+        for _ in 0..32 { mesh.tick().unwrap(); }
+        assert!(!mesh.pe(1, 0).core.thread_zero_empty());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_main_kicks_and_terminates_both_collectors_supply_addresses() {
+    use super::program::{Atom, Program};
+    let program = Program { heap_img: vec![vec![Atom::Int(42)]], comb_img: vec![] };
+    let mut mesh = OurosMesh::new(2, 1, vec![
+        ProcessingElement::new((0, 0), &program, 0, 64, 0.0),
+        ProcessingElement::new((1, 0), &program, 0, 64, 0.0),
+    ]);
+    for pe in &mut mesh.pes { pe.fishing.set_enabled(false); }
+    assert!(!mesh.done());
+    for _ in 0..32 { mesh.tick().unwrap(); }
+    assert!(mesh.pe(0, 0).core.ni_address().is_some());
+    assert!(mesh.pe(1, 0).core.ni_address().is_some());
+    assert_eq!(mesh.pe(1, 0).core.dheap.heap_mem.ram[0][0], Atom::Nop);
+    // Even a broadcast start cannot make the fellow execute address zero.
+    for pe in &mut mesh.pes { pe.input.start = true; }
+    mesh.tick().unwrap();
+    for pe in &mut mesh.pes { pe.input.start = false; }
+    for _ in 0..64 {
+        if mesh.done() { break; }
+        mesh.tick().unwrap();
+    }
+    assert!(mesh.done());
+    assert!(!mesh.pe(1, 0).core.done());
+    assert!(mesh.pe(1, 0).core.thread_zero_empty());
 }

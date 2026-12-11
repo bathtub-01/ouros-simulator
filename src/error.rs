@@ -33,7 +33,10 @@ pub enum SimulationMode {
 #[derive(Debug, thiserror::Error)]
 pub enum Simulation {
     #[error("Some shite: {0}")]
-    StringError(String)
+    StringError(String),
+    /// Intentional early stop, reported through the normal simulation error path.
+    #[error("FISH TEST PASSED: fellow PE {receiver:?} installed and launched a migrated spark on thread 0 at cycle {cycle}")]
+    FishTestSucceeded { receiver: (u8, u8), cycle: u32 },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -67,6 +70,12 @@ pub enum BenchmarkingMode {
 }
 
 pub fn report_ouros(e: Ouros) {
+    if matches!(&e, Ouros::SimulationMode(SimulationMode::Simulation(
+        Simulation::FishTestSucceeded { .. }
+    ))) {
+        eprintln!("{e}");
+        return;
+    }
     dbg!(&e);
     // TODO: yet to report it properly
     // match e {}

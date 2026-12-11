@@ -1,41 +1,92 @@
-# Ouros NI and failure-only random fishing
+# Network interface and FISH
 
-## Packet and NI boundary
+## Protocol
 
-The NoC transports `Packet<NetworkPayload>`; the outer packet contains `source` and `dest` PE coordinates, and the payload is a sum type:
+- `Fish { origin, return_addr, age }`: the origin PE has reserved a local
+  heap address. Age counts unsuccessful probes, not router hops.
+- `FishFailed { return_addr }`: cancel the matching reservation and begin
+  the existing retry cooldown.
+- `FishSuccess { dst, src, node }`: FISH-specific PUT(MOVE), not retry-FETCH
+  PUT_FRESH. The packet contains exactly one source-local App.
+- `App(App)` remains raw external transport traffic and is not executed.
 
-```rust
-pub enum NetworkPayload {
-    App(App),
-    Fish { origin: (u8, u8), age: u16 },
-    FishFailed,
-}
-```
+The NI retains its RX FIFO and no TX FIFO. `Fishing` owns one pending TX
+register and at most one outstanding request. The original random routing,
+origin exclusion and failed-probe age policy are unchanged.
 
-`Packet.source` is overwritten by the local NI each time a packet is sent, **including on forwarding**. `Fish.origin` persists across all hops to identify the original fisherman. `age` counts failed probes, **not network-router hops**. No FETCH, PUT, proxy, or migration payload encoding is defined yet.
+## Donor: idle-only, synchronous claim
 
-The NI is a transport: one bounded RX FIFO (`NI_RX_DEPTH`), **no TX FIFO**. Its core-side TX drives the router's two-entry local input FIFO directly, using ready/valid backpressure. The fishing dispatcher uses a *single pending-flit register* to hold output stable until accepted by the router; that register is not a general transmit queue. The NI itself does not decode or rewrite Apps. Non-fishing `App` flits remain visible through the existing external PE protocol stub and are never automatically routed to DHeap A/B.
+Sparks are address-based hints. There is no allocation generation; an old
+FIFO entry can select a newly sparked App at the same address. The FIFO head
+is registered. The `still_spark` bit is cleared on reclaim or successful
+validation; retiring an invalid FIFO entry alone does not clear that bit.
 
-## Failure-only fishing
+1. If the spark FIFO is empty or GC is not Idle, forward/fail the FISH
+   without probing or consuming any hints.
+2. Lock DHeap A, wait for its FSM to reach Idle and settle outstanding
+   writes/reclamation/feedback. B and the Reducer remain independently
+   serviceable. An unpublished candidate is not read from old RAM contents.
+3. In one cycle issue physical heap A, working-bit A and still-spark A
+   reads for the registered FIFO head; retire it into the probe register.
+   Hold the collector in Idle (prevent a new collection and immediate
+   reclamation). Next cycle classify the synchronous outputs. Reject
+   invalid, working, WHNF, proxy, or not-yet-published Apps. On rejection,
+   the next head can be issued on that same edge.
+4. Retain a validated App in the claim register and clear its spark bit.
+   Deduplicate its child addresses (bounded by App length). Issue one
+   remote-RC RAM read per cycle, consuming the previous response on the
+   next cycle. Preflight all counts before any increment, so overflow can
+   discard the optional spark without partial accounting. Then write one
+   incremented count per cycle. GC remains Idle and DHeap A exclusive
+   through the transaction; no extra claim root scan is needed.
+5. After all writes commit, install the forwarding cell through heap A and
+   publish FishSuccess in the durable pending-TX register on the same edge.
+   The pre-pinned receiver reservation protects the reverse reference.
+   Release A and the GC idle hold; the pending TX register retains the
+   response under router backpressure.
 
-Each PE has a `Fishing` controller in `processing_element.rs`:
+The existing producer CAM and pending feedback/deallocation checks are
+combinational checks over bounded pipeline/FIFO state, not RAM reads.
 
-1. If **thread 0's DHeap address stack is empty**, the PE has no outstanding fish, and it is not cooling down, generate `Fish { origin: self, age: 0 }` to a pseudorandom mesh PE other than itself. This also works for an unstarted idle PE; a 1-node mesh simply does not fish.
-2. A PE receiving `Fish` checks whether its spark pool has **any** candidate passing `stillSpark && !working && !WHNF`. This is an advisory probe only, not an atomic claim.
-3. If there is **no** candidate, increment `age` and forward the same fish to another pseudorandom PE excluding the current PE and its **original** requester. The forwarded flit's `source` becomes the forwarding PE; `origin` remains unchanged.
-4. If the incremented age reaches `FISH_MAX_AGE`, or there is no eligible next hop (e.g., a 2-node mesh), return `FishFailed` directly to the origin. That reply must successfully enter the router input FIFO before the controller can process another incoming FISH.
-5. The fisherman holds only **one** outstanding request. On `FishFailed`, clear the pending-request state and wait **`FISH_RETRY_DELAY` complete cycles** before attempting again; send only if thread 0 is still empty.
+## Fisherman
 
-The RNG is a reproducible, per-PE xorshift64* generator. It samples a set of allowed mesh coordinates without rejection or temporary allocation; this is a simple random probe scheme, *not* guided fishing.
+Only fellows originate FISH. A reservation borrows the DHeap AddrBox slot
+once A is locked and Idle. Initialize the reserved cell through B and set its
+known-zero incoming count to one through the RC RAM write port while GC is
+Idle. Thread 0 is reserved until the reply. On failure, the known provisional
+count is cleared by one clocked write, also in Idle. GC subsequently reclaims
+unused reservations. These two writes do not need an RMW because the old
+count is known by protocol invariant.
 
-**Success explicitly deferred:** If a PE receives `Fish` and has a usable spark candidate, it does **not** send `FishFailed` and does **not** pop the spark. It leaves the request at the head of its NI RX FIFO for a future claim/migration handler. Such a request can block subsequent RX traffic: this is a deliberate limitation of the failure-only milestone, not a usable success protocol.
+The success handler holds the RX head during unpacking. Allocate at most one
+proxy per distinct remote child per cycle using only the DHeap address slot,
+write proxies via B, and keep temporary roots until the parent is installed.
+Rewrite every transferred PTR into a local shared PTR. Write the rewritten
+parent via B, then activate from the retained parent register on a subsequent
+edge, without a direct heap read. The local launch sideband establishes the
+thread-0 stack/frame/working state and emits a normal ActiveApp. Completion
+writes back WHNF and pops thread 0, allowing further fishing.
 
-## Configuration and follow-on work
+## Roles and startup
 
-- `NI_RX_DEPTH = 4`: receive buffering per NI.
-- `FISH_MAX_AGE = 4`: number of unsuccessful candidate probes, including the first recipient.
-- `FISH_RETRY_DELAY = 16`: full cycles between receiving failure and starting another request.
+`ProcessingElement::new` assigns (0,0) as main, with the supplied heap and
+code images. Fellows start with an empty heap and the same code image.
+`new_with_role(..., is_main)` permits explicit role and local image selection.
+Both roles initialize GC free lists and stage free addresses before any
+execution. Only main accepts `start`, reads heap address zero synchronously,
+and emits the initial thread-0 token on the following edge. Only main can
+assert `done`; a fellow's empty thread 0 is an idle status, not termination.
+`OurosMesh::done` observes the main completion signal. `OurosCore::new`
+continues to construct a standalone main core.
 
-No distributed GC, reference counting, graph transfer, proxy allocation, or FETCH/PUT handling is implemented. A success handler must atomically reserve a spark against local activation and reclaim, preserve its reachable graph across migration, and establish distributed reference counts before releasing protection. It must also deal with stillSpark address reuse (ABA); the candidate probe alone is not a proof of eligibility to migrate.
+## Remaining scope
 
-The mesh calls each PE's dispatcher once per simulated cycle, using the same old-cycle RX/TX handshakes as the NI and router. Unit tests cover forwarding exclusions, age, two-node/single-node edges, busy thread 0, failed reply/cooldown, TX backpressure, and a multi-hop mesh failure trace.
+- Retry FETCH/WAIT/PUT_REF/PUT_FRESH/PUT_WHNF and network RELEASE remain
+  unimplemented. A demanded FetchMe parks the local thread. Successful
+  moves retain remote counts conservatively until RELEASE exists.
+- Local-spark scheduling and guided fishing remain separate milestones.
+- The revised FISH path uses clocked RAM accesses. The pre-existing GC
+  bookkeeping implementation still includes simulator-only inspections;
+  this change is not an audit of every older subsystem's timing model.
+- Source-only archive: tests are supplied but were not compiled or executed
+  in the editing environment (no Cargo manifest or Rust/Verus toolchain).

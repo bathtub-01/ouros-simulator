@@ -15,6 +15,9 @@ pub use countdown::*;
 pub mod fib;
 pub use fib::*;
 
+pub mod fibpar;
+pub use fibpar::*;
+
 pub mod mss;
 pub use mss::*;
 

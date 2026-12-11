@@ -11,7 +11,7 @@ use super::addr_box::AddrBox;
 use super::alu::{Alu, AluStat};
 use super::config::*;
 use super::deref_heap_new::{DrfHeap, DrfHeapStat};
-use super::garbage_collector::{GbgCollector, GbgCollectorStat};
+use super::garbage_collector::{GbgCollector, GbgCollectorStat, NiGcOp};
 use super::program::*;
 use super::reducer::{Reducer, ReducerStat};
 use super::spark_pool::SparkPool;
@@ -43,6 +43,18 @@ fn get_dests(app: &App) -> DESTs {
 #[derive(Default)]
 pub struct OurosCoreInput {
     pub start: bool,
+    pub ni_lock_a: bool,
+    pub ni_probe: Option<usize>,
+    pub ni_alloc: bool,
+    pub ni_gc_op: Option<NiGcOp>,
+    pub ni_claim_active: bool,
+    pub ni_temporary_roots: Vec<usize>,
+    pub ni_write: Option<FrozenApp>,
+    pub ni_forward: Option<FrozenApp>,
+    pub ni_launch: Option<FrozenApp>,
+    pub reserve_thread_zero: bool,
+    pub ni_pop_spark: bool,
+    pub ni_clear_spark: Option<usize>,
 }
 
 impl HwInput for OurosCoreInput {}
@@ -60,6 +72,7 @@ pub struct OurosCoreStat<'a> {
 
 pub struct OurosCore {
     pub heap_size: usize,
+    is_main: bool,
     cycle_ctr: u32,
     peak_workset_size: usize,
     free_from: usize,
@@ -102,14 +115,22 @@ pub struct OurosCore {
 
 impl OurosCore {
     pub fn new(prog: &Program, detail_lv: u8, heap_size: usize, gc_at: f32) -> Self {
+        Self::new_with_role(prog, detail_lv, heap_size, gc_at, true)
+    }
+
+    /// All PEs initialize their collector and allocator; only main starts main.
+    /// The caller supplies the local heap image (normally empty on fellows).
+    pub fn new_with_role(prog: &Program, detail_lv: u8, heap_size: usize, gc_at: f32, is_main: bool) -> Self {
         let buffer_usage: bool = detail_lv >= DLV_BUFFER_USAGE;
         Self {
             heap_size,
+            is_main,
             cycle_ctr: 0,
             peak_workset_size: 0,
             free_from: prog.heap_img.len(),
             input: Default::default(),
             dheap: DrfHeap::new(heap_size)
+                .role(is_main)
                 .program(&prog.heap_img)
                 .detail(detail_lv),
             gc: GbgCollector::new(heap_size, prog.heap_img.len(), gc_at)
@@ -154,6 +175,7 @@ impl OurosCore {
 
     /// Candidate-only check for future work stealing. It is intentionally
     /// *not* an atomic claim; migrating requires GC and ownership barriers.
+    #[cfg(test)]
     pub fn spark_front_stealable(&self) -> bool {
         match self.spark_pool.front_candidate() {
             Some(addr) => self.dheap.spark_target_eligible(addr),
@@ -163,12 +185,44 @@ impl OurosCore {
 
     /// Candidate-only test: skip invalid hints in the FIFO. Does not claim
     /// or protect an App; success will need GC barriers and ownership transfer.
+    #[cfg(test)]
     pub fn has_stealable_spark_candidate(&self) -> bool {
-        (0..self.spark_pool.len()).any(|i| match self.spark_pool.search(i) {
-            Some(Atom::Ptr(addr, _, _)) =>
-                self.spark_pool.still_spark(addr) && self.dheap.spark_target_eligible(addr),
-            _ => false,
-        })
+        (0..self.spark_pool.len()).any(|i| self.spark_pool.candidate_at(i)
+            .is_some_and(|addr| self.dheap.spark_target_eligible(addr)))
+    }
+
+    pub fn is_main(&self) -> bool { self.is_main }
+
+    /// NI may take A only after the current multi-cycle operation drains.
+    pub fn ni_idle(&self) -> bool { self.dheap.ni_idle() }
+    pub fn ni_can_launch(&self) -> bool { self.dheap.ni_can_launch() }
+    pub fn ni_can_gc(&self) -> bool { !self.buffers_feedback.out_valid() }
+    pub fn ni_gc_idle(&self) -> bool { self.gc.is_idle() }
+    pub fn ni_rc_data(&self) -> u16 { self.gc.rc_read_data() }
+    pub fn ni_probe_data(&self) -> (App, bool) { self.dheap.ni_probe_data() }
+    #[cfg(test)]
+    pub fn remote_count(&self, addr: usize) -> u16 { self.gc.remote_count(addr) }
+    pub fn ni_claim_ready(&self) -> bool {
+        !self.buffers_dealloc.out_valid() && !self.dheap.dealloc_valid()
+    }
+
+    pub fn ni_can_write(&self) -> bool {
+        self.ni_idle() && !self.buffers_dheap_b_0.out_valid()
+            && !self.buffers_dheap_b_1.out_valid()
+    }
+
+    pub fn ni_address(&self) -> Option<usize> {
+        let idx = CONSUMERS - 1;
+        if self.ni_idle() && self.ni_can_gc() && self.ni_can_write()
+            && self.abox.consume_addr_valid()[idx] {
+            Some(self.abox.consume_addr_bits()[idx])
+        } else { None }
+    }
+
+    pub fn ni_write_outstanding(&self, addr: usize) -> bool {
+        self.reducer.found_at(addr)
+            || self.buffers_dheap_b_0.queue.iter().any(|a| a.heap_addr == addr)
+            || self.buffers_dheap_b_1.queue.iter().any(|a| a.heap_addr == addr)
     }
 
     pub fn thread_zero_empty(&self) -> bool {
@@ -259,7 +313,32 @@ impl HwModule for OurosCore {
         // Queued sparks are disposable hints, not GC roots. No GC lock is
         // needed on DHeap A or the FIFO. The collector only invalidates
         // flags for addresses it actually reclaims this cycle.
-        self.spark_pool.input.pop_ready = false; // no remote stealer yet
+        self.spark_pool.input.pop_ready = self.input.ni_pop_spark;
+        self.spark_pool.input.claim_clear = self.input.ni_clear_spark;
+        self.dheap.input.ni_lock_a = self.input.ni_lock_a;
+        self.dheap.input.ni_probe = self.input.ni_probe;
+        self.spark_pool.input.probe_addr = self.input.ni_probe;
+        self.dheap.input.ni_owns_addr = self.input.ni_alloc;
+        self.dheap.input.ni_forward = self.input.ni_forward.clone();
+        self.dheap.input.ni_launch = self.input.ni_launch.clone();
+        self.dheap.input.reserve_thread_zero = self.input.reserve_thread_zero;
+        self.dheap.input.remote_target_shared = self.dheap.remote_target_shared();
+        self.gc.input.ni_op = self.input.ni_gc_op;
+        self.dheap.input.ni_pin_write = match self.input.ni_gc_op {
+            Some(NiGcOp::Allocate { addr, incoming: true }) => Some((addr, true)),
+            Some(NiGcOp::WriteRc { addr, count }) => Some((addr, count != 0)),
+            _ => None,
+        };
+        self.gc.input.claim_active = self.input.ni_claim_active;
+        self.gc.input.temporary_roots = self.input.ni_temporary_roots.clone();
+        if self.input.ni_alloc && (!self.input.ni_lock_a || !self.ni_idle() || !self.ni_can_gc()) {
+            return Err("NI allocation without idle A and GC grant".into());
+        }
+        // NI write is the lowest-priority third input to the B arbiter.
+        if self.input.ni_write.is_some() && !self.ni_can_write() {
+            return Err("NI B write without grant".into());
+        }
+        self.dheap.input.ni_install_b = self.input.ni_write.is_some();
         // this 'kind of' fixes the ring problem
         for _ in 0..2 {
             // gc control signals
@@ -279,7 +358,7 @@ impl HwModule for OurosCore {
 
             self.abox.input.free_addr_bits = *self.buffers_free_addr.dout().unwrap_or(&0);
             self.abox.input.free_addr_valid = self.buffers_free_addr.out_valid();
-            self.abox.input.addr_consume[CONSUMERS - 1] = self.dheap.free_addr_req();
+            self.abox.input.addr_consume[CONSUMERS - 1] = self.input.ni_alloc || self.dheap.free_addr_req();
             self.abox.input.addr_consume[0..CONSUMERS - 1]
                 .copy_from_slice(&self.reducer.consume_demands());
             self.abox.input.dheap_feedback_valid = self.dheap.need_split();
@@ -374,6 +453,12 @@ impl HwModule for OurosCore {
                     }
                 }
             });
+
+            if let Some(app) = &self.input.ni_write {
+                debug_assert!(!self.arbiter_dheap_b.out_valid());
+                self.dheap.input.port_b_valid = true;
+                self.dheap.input.port_b_bits = app.clone();
+            }
 
             self.reducer.input.link(|input| {
                 input.in_valid = self.arbiter_reducer.out_valid();

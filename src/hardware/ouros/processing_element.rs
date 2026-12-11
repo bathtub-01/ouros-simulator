@@ -1,6 +1,5 @@
-//! One PE: graph-reduction core, NI, and a minimal control-message dispatcher.
-//! Fishing handles only failure paths. App traffic remains externally exposed
-//! for the future FETCH/PUT dispatcher, never injected into DHeap implicitly.
+//! PE protocol dispatcher: one in-flight FISH per requester, a bounded
+//! single-App claim/unpack transaction, and one TX skid register in Fishing.
 
 use crate::hardware::noc::router::{RouterPortIn, RouterPortOut};
 use crate::hw_module::{HwInput, HwModule};
@@ -9,8 +8,47 @@ use super::fishing::Fishing;
 use super::network_interface::{
     CoreNetworkInput, CoreNetworkOutput, NetworkFlit, NetworkInterface, NetworkPayload,
 };
-use super::ouros_core::OurosCore;
-use super::program::Program;
+use super::ouros_core::{OurosCore, OurosCoreInput};
+use super::garbage_collector::NiGcOp;
+use super::program::{App, Atom, FrozenApp, GlobalAddr, Program, is_whnf};
+
+/// The source owns the App until its children are accounted for and the
+/// forwarding write and durable reply are committed on the same edge.
+struct Claim {
+    root: usize,
+    node: App,
+    children: Vec<usize>,
+    next: usize,
+    counts: Vec<u16>,
+    rc_pending: bool,
+}
+
+/// A single received App stays at the NI RX head throughout unpacking.
+/// `proxies` is bounded by APP_LENGTH and doubles as a temporary root set.
+/// The rewritten parent is retained for activation after the B write.
+struct Install {
+    dst: usize,
+    src: GlobalAddr,
+    node: App,
+    proxies: Vec<(usize, usize)>,
+    parent_written: Option<App>,
+}
+
+fn proxy(target: GlobalAddr) -> App {
+    let mut app = App::default();
+    app[0] = Atom::FetchMe(target);
+    app
+}
+
+fn distinct_children(app: &App) -> Vec<usize> {
+    let mut children = Vec::new();
+    for atom in app {
+        if let Atom::Ptr(addr, _, _) = *atom {
+            if !children.contains(&addr) { children.push(addr); }
+        }
+    }
+    children
+}
 
 #[derive(Default)]
 pub struct ProcessingElementInput {
@@ -26,6 +64,10 @@ pub struct ProcessingElement {
     pub core: OurosCore,
     pub ni: NetworkInterface,
     pub fishing: Fishing,
+    claim: Option<Claim>,
+    probe: Option<usize>,
+    start_pending: bool,
+    install: Option<Install>,
 }
 
 impl ProcessingElement {
@@ -36,11 +78,28 @@ impl ProcessingElement {
         heap_size: usize,
         gc_at: f32,
     ) -> Self {
+        if coord == (0, 0) {
+            Self::new_with_role(coord, program, detail_lv, heap_size, gc_at, true)
+        } else {
+            // All PEs have the code ROM, but only main owns the initial graph.
+            let fellow = Program { heap_img: Vec::new(), comb_img: program.comb_img.clone() };
+            Self::new_with_role(coord, &fellow, detail_lv, heap_size, gc_at, false)
+        }
+    }
+
+    pub fn new_with_role(
+        coord: (u8, u8), program: &Program, detail_lv: u8,
+        heap_size: usize, gc_at: f32, is_main: bool,
+    ) -> Self {
         Self {
             input: Default::default(),
-            core: OurosCore::new(program, detail_lv, heap_size, gc_at),
+            core: OurosCore::new_with_role(program, detail_lv, heap_size, gc_at, is_main),
             ni: NetworkInterface::new(coord),
             fishing: Fishing::new(coord),
+            claim: None,
+            probe: None,
+            start_pending: false,
+            install: None,
         }
     }
 
@@ -85,31 +144,224 @@ impl ProcessingElement {
     }
 }
 
+impl ProcessingElement {
+    /// Schedule one source-side step. A is locked before checking idle;
+    /// B remains available to ordinary frozen writes and GC reads.
+    fn serve_fish(&mut self, origin: (u8, u8), return_addr: usize, tx_available: bool)
+        -> Result<(bool, Option<(usize, App)>), String>
+    {
+        if let Some(claim) = &mut self.claim {
+            self.core.input.ni_lock_a = true;
+            self.core.input.ni_claim_active = true;
+            // Read all counts before writing any: a saturated count rejects
+            // the optional spark without a partially committed transfer.
+            if claim.counts.len() < claim.children.len() {
+                if claim.rc_pending {
+                    let count = self.core.ni_rc_data();
+                    if count == u16::MAX {
+                        self.claim = None;
+                        return Ok((true, None));
+                    }
+                    claim.counts.push(count + 1);
+                    claim.rc_pending = false;
+                }
+                // Pipeline successive synchronous reads where possible.
+                if claim.counts.len() < claim.children.len() {
+                    let child = claim.children[claim.counts.len()];
+                    if !self.core.ni_write_outstanding(child) {
+                        self.core.input.ni_gc_op = Some(NiGcOp::ReadRc(child));
+                        claim.rc_pending = true;
+                    }
+                    return Ok((false, None));
+                }
+            }
+            if claim.next < claim.children.len() {
+                self.core.input.ni_gc_op = Some(NiGcOp::WriteRc {
+                    addr: claim.children[claim.next], count: claim.counts[claim.next],
+                });
+                claim.next += 1;
+                return Ok((false, None));
+            }
+            if !tx_available { return Ok((false, None)); }
+            self.core.input.ni_forward = Some(FrozenApp {
+                heap_addr: claim.root,
+                load: proxy(GlobalAddr { pe: origin, addr: return_addr }),
+            });
+            let result = (claim.root, claim.node);
+            self.claim = None;
+            return Ok((true, Some(result)));
+        }
+
+        if !tx_available { return Ok((false, None)); }
+        // A registered RAM response belongs to the head popped on the
+        // preceding edge. On rejection, issue the next head in this cycle.
+        if let Some(root) = self.probe.take() {
+            self.core.input.ni_lock_a = true;
+            self.core.input.ni_claim_active = true;
+            let (node, working) = self.core.ni_probe_data();
+            if self.core.spark_pool.probe_valid() && !working && !is_whnf(&node)
+                && !matches!(node[0], Atom::Nop | Atom::FetchMe(_))
+                && !node.iter().any(|a| matches!(a, Atom::Ptr(_, _, true) | Atom::FetchMe(_))) {
+                let children = distinct_children(&node);
+                self.core.input.ni_clear_spark = Some(root);
+                self.claim = Some(Claim {
+                    root, node, children, next: 0, counts: Vec::new(), rc_pending: false,
+                });
+                return Ok((false, None));
+            }
+        }
+
+        let Some(Atom::Ptr(root, _, _)) = self.core.spark_pool.front() else {
+            return Ok((true, None));
+        };
+        // Idle-only, including the probe itself. Never pin a graph after
+        // sweep has begun. Leave unexamined hints queued if GC is busy.
+        if !self.core.ni_gc_idle() { return Ok((true, None)); }
+        self.core.input.ni_lock_a = true;
+        if !self.core.ni_idle() { return Ok((false, None)); }
+        // The normal frozen-App producer CAM prevents probing a cell before
+        // its write has committed. Do not occupy A while waiting for it.
+        if self.core.ni_write_outstanding(root) {
+            self.core.input.ni_lock_a = false;
+            self.core.input.ni_claim_active = false;
+            return Ok((false, None));
+        }
+        // Drain any older immediate-reclaim/feedback events before reserving
+        // the graph. Do not inhibit GC until the events have drained.
+        if !self.core.ni_can_gc() || !self.core.ni_claim_ready() {
+            self.core.input.ni_claim_active = false;
+            return Ok((false, None));
+        }
+        self.core.input.ni_claim_active = true;
+        self.core.input.ni_probe = Some(root);
+        self.core.input.ni_pop_spark = true;
+        self.probe = Some(root);
+        Ok((false, None))
+    }
+
+    fn allocate_for_ni(&mut self, addr: usize, load: App, incoming: bool) {
+        self.core.input.ni_lock_a = true;
+        self.core.input.ni_alloc = true;
+        self.core.input.ni_gc_op = Some(NiGcOp::Allocate { addr, incoming });
+        self.core.input.ni_write = Some(FrozenApp { heap_addr: addr, load });
+    }
+
+    /// Allocate one proxy per distinct source address, through the sole DHeap
+    /// AddrBox slot. Only after all B writes commit is the parent published.
+    fn receive_success(&mut self, dst: usize, src: GlobalAddr, node: App) -> Result<bool, String> {
+        if self.fishing.reservation() != Some(dst) {
+            return Err("fish success does not match a pinned reservation".into());
+        }
+        if is_whnf(&node) || matches!(node[0], Atom::FetchMe(_)) {
+            return Err("fish success must carry fresh work".into());
+        }
+        let mut install = self.install.take().unwrap_or_else(|| Install {
+            dst, src, node, proxies: Vec::new(), parent_written: None,
+        });
+        if install.dst != dst || install.src != src || install.node != node {
+            return Err("NI RX head changed during fish installation".into());
+        }
+        self.core.input.ni_temporary_roots.extend(install.proxies.iter().map(|&(_, local)| local));
+        if let Some(local) = install.parent_written {
+            // Thread 0 has been reserved since launch. A launch is a local
+            // start sideband, not an uncontextualized network ActiveApp.
+            self.core.input.ni_lock_a = true;
+            if self.core.ni_can_launch() {
+                self.core.input.ni_launch = Some(FrozenApp {
+                    heap_addr: dst, load: local,
+                });
+                return Ok(true);
+            }
+        } else if let Some(remote) = distinct_children(&node).into_iter()
+            .find(|remote| !install.proxies.iter().any(|&(p, _)| p == *remote)) {
+            self.core.input.ni_lock_a = true;
+            if let Some(local) = self.core.ni_address() {
+                self.allocate_for_ni(local, proxy(GlobalAddr { pe: src.pe, addr: remote }), false);
+                self.core.input.ni_temporary_roots.push(local);
+                install.proxies.push((remote, local));
+            }
+            // If no address is currently available, let DHeap A run while
+            // the collector/allocator refills the slot (no grant held).
+            else if self.core.ni_idle() { self.core.input.ni_lock_a = false; }
+        } else {
+            self.core.input.ni_lock_a = true;
+            if self.core.ni_can_write() {
+                let mut local = node;
+                for atom in &mut local {
+                    if let Atom::Ptr(remote, _, _) = *atom {
+                        let addr = install.proxies.iter().find(|&&(p, _)| p == remote).unwrap().1;
+                        // Repeated pointers share one proxy; never keep a
+                        // donor's unique/new bits on a cross-core edge.
+                        *atom = Atom::Ptr(addr, false, false);
+                    }
+                }
+                self.core.input.ni_write = Some(FrozenApp { heap_addr: dst, load: local });
+                install.parent_written = Some(local);
+            }
+        }
+        self.install = Some(install);
+        Ok(false)
+    }
+}
+
 impl HwModule for ProcessingElement {
     fn update_local(&mut self) -> Result<(), String> {
-        self.core.input.start = self.input.start;
-        let ni_output = self.ni.core_port(); // old-cycle RX FIFO and ready
-        let incoming = if ni_output.rx_valid { Some(ni_output.rx_bits.clone()) } else { None };
-        let control = incoming.as_ref().is_some_and(|pkt| {
-            matches!(&pkt.load, NetworkPayload::Fish { .. } | NetworkPayload::FishFailed)
-        });
-        let fish_tx_fire = self.fishing.pending_tx().is_some() && ni_output.tx_ready;
-        let rx_ready = if control {
-            let has_spark = matches!(&incoming.as_ref().unwrap().load, NetworkPayload::Fish { .. })
-                && self.core.has_stealable_spark_candidate();
-            self.fishing.accepts(incoming.as_ref().unwrap(), has_spark, fish_tx_fire)
-        } else {
-            self.input.network.rx_ready
+        self.start_pending |= self.input.start && self.core.is_main();
+        let start = self.start_pending && self.probe.is_none() && self.claim.is_none()
+            && self.core.ni_idle();
+        if start { self.start_pending = false; }
+        self.core.input = OurosCoreInput {
+            start,
+            reserve_thread_zero: self.fishing.waiting_for_reply(),
+            ..Default::default()
         };
-
+        let ni_output = self.ni.core_port();
+        let incoming = ni_output.rx_valid.then(|| ni_output.rx_bits.clone());
+        let fish_tx_fire = self.fishing.pending_tx().is_some() && ni_output.tx_ready;
+        let tx_available = self.fishing.tx_available(fish_tx_fire);
+        // Capture old-cycle TX before advance potentially replaces the skid.
         let (tx_valid, tx_bits) = self.selected_tx();
+        let mut launch = None;
+        let mut claimed = None;
+        let mut fish_rx = None;
+        let mut rx_ready = false;
+        if let Some(packet) = incoming.as_ref() {
+            match &packet.load {
+                NetworkPayload::Fish { origin, return_addr, .. } => {
+                    if !self.core.input.start {
+                        let (ready, result) = self.serve_fish(*origin, *return_addr, tx_available)?;
+                        rx_ready = ready;
+                        claimed = result;
+                    }
+                }
+                NetworkPayload::FishFailed { return_addr } => {
+                    if self.fishing.reservation() == Some(*return_addr) {
+                        if self.core.ni_gc_idle() {
+                            // Reservation is exactly one until a successful reply.
+                            self.core.input.ni_gc_op = Some(NiGcOp::WriteRc { addr: *return_addr, count: 0 });
+                            rx_ready = true;
+                        }
+                    } else { rx_ready = true; }
+                }
+                NetworkPayload::FishSuccess { dst, src, node } => {
+                    if src.pe != packet.source { return Err("fish success source mismatch".into()); }
+                    rx_ready = self.receive_success(*dst, *src, *node)?;
+                }
+                NetworkPayload::App(_) => { rx_ready = self.input.network.rx_ready; }
+            }
+            if rx_ready && !matches!(&packet.load, NetworkPayload::App(_)) {
+                fish_rx = Some(packet.clone());
+            }
+        } else if !self.core.is_main() && self.core.ni_gc_idle() && self.fishing.can_launch(self.core.thread_zero_empty(), false, fish_tx_fire) {
+            self.core.input.ni_lock_a = true;
+            if let Some(addr) = self.core.ni_address() {
+                self.allocate_for_ni(addr, App::default(), true);
+                self.core.input.reserve_thread_zero = true;
+                launch = Some(addr);
+            } else if self.core.ni_idle() { self.core.input.ni_lock_a = false; }
+        }
         self.ni.input.core = CoreNetworkInput { tx_valid, tx_bits, rx_ready };
-        // The NI RX FIFO and the fishing FSM must observe exactly the same
-        // handshake. A backed-up reply consumes neither an incoming FISH nor
-        // a slot in the router's local TX FIFO until ready.
-        let fish_rx = if control && rx_ready { incoming } else { None };
-        let thread_zero_empty = self.core.thread_zero_empty();
-        self.fishing.advance(fish_tx_fire, fish_rx, thread_zero_empty);
+        self.fishing.advance(fish_tx_fire, fish_rx, launch, claimed);
         Ok(())
     }
 
@@ -117,5 +369,32 @@ impl HwModule for ProcessingElement {
         self.core.tick()?;
         self.ni.tick()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod claim_timing_tests {
+    use super::*;
+    use super::super::program::AluOp;
+
+    #[test]
+    fn busy_gc_leaves_hint_queued_without_probe() {
+        let program = Program { heap_img: vec![vec![Atom::Prm(AluOp::Add, false),
+            Atom::Int(1), Atom::Int(2)]], comb_img: vec![] };
+        let mut pe = ProcessingElement::new_with_role((0, 0), &program, 0, 32, 1.0, true);
+        pe.core.spark_pool.input.offer_valid = true;
+        pe.core.spark_pool.input.offer_bits = Atom::Ptr(0, false, false);
+        pe.core.spark_pool.tick().unwrap();
+        pe.core.spark_pool.input.offer_valid = false;
+        for _ in 0..64 {
+            pe.tick().unwrap();
+            if !pe.core.ni_gc_idle() { break; }
+        }
+        assert!(!pe.core.ni_gc_idle());
+        pe.core.input = Default::default();
+        assert_eq!(pe.serve_fish((1, 0), 9, true).unwrap(), (true, None));
+        assert_eq!(pe.core.spark_pool.len(), 1);
+        assert!(pe.core.input.ni_probe.is_none());
+        assert!(!pe.core.input.ni_lock_a);
     }
 }

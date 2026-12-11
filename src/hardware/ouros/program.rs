@@ -26,6 +26,13 @@ pub enum SpeCell {
     Lit(i32),
 }
 
+/// A globally routable heap reference; ordinary Ptr remains local.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct GlobalAddr {
+    pub pe: (u8, u8),
+    pub addr: usize,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum Atom {
     #[default]
@@ -39,6 +46,7 @@ pub enum Atom {
     Y,
     Seq,
     Par,
+    FetchMe(GlobalAddr),
     Arg(usize, Unique),
     Try,
     Spe(AluOp, RevCond, SpeCell, SpeCell, usize),
@@ -56,6 +64,7 @@ impl fmt::Display for Atom {
             Atom::Y => write!(f, "Y"),
             Atom::Seq => write!(f, "SEQ"),
             Atom::Par => write!(f, "PAR"),
+            Atom::FetchMe(g) => write!(f, "FETCHME({:?}:{})", g.pe, g.addr),
             Atom::Arg(arg, _) => write!(f, "ARG({})", arg),
             Atom::E(e) => write!(f, "ERR({})", e),
             Atom::Try => write!(f, "TRY"),
@@ -212,7 +221,7 @@ pub fn is_new(atom: &Atom) -> bool {
 }
 
 pub fn is_lit_atom(atom: &Atom) -> bool {
-    !matches!(atom, Atom::Nop | Atom::Ptr(_, _, _))
+    !matches!(atom, Atom::Nop | Atom::Ptr(_, _, _) | Atom::FetchMe(_))
 }
 
 pub fn is_comb(atom: &Atom) -> bool {

@@ -299,8 +299,10 @@ impl Reducer {
     }
 
     /// whether an app is not emitted yet
-    pub fn found(&self) -> bool {
-        if *self.reg_big_spine_pending.value() && self.input.search == *self.addr_regs[0].value() {
+    pub fn found(&self) -> bool { self.found_at(self.input.search) }
+
+    pub fn found_at(&self, addr: usize) -> bool {
+        if *self.reg_big_spine_pending.value() && addr == *self.addr_regs[0].value() {
             return true;
         }
 
@@ -314,7 +316,7 @@ impl Reducer {
                 for atm in self.reg_spine.value().iter().skip(*self.reg_idx.value()) {
                     match atm {
                         Atom::Ptr(p, _, true) => {
-                            if self.input.search == *self.addr_regs[*p + used].value() {
+                            if addr == *self.addr_regs[*p + used].value() {
                                 return true;
                             }
                         }
@@ -328,7 +330,7 @@ impl Reducer {
                 }
                 false
             }
-            Stm::Special => self.input.search == self.input.free_addrs[0],
+            Stm::Special => addr == self.input.free_addrs[0],
             _ => false,
         }
     }

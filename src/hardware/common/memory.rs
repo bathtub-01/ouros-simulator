@@ -37,6 +37,9 @@ impl<T: Default + Clone> SinglePortMem<T> {
         self.ram.splice(0..img.len(), img.clone());
     }
 
+    /// Simulator inspection; not an additional physical RAM port.
+    pub fn peek(&self, addr: usize) -> &T { &self.ram[addr] }
+
     pub fn dout(&self) -> &T {
         &self.holder
     }

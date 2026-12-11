@@ -75,9 +75,21 @@ fn no_ptr_cell(st: CellState) -> GCCell {
     GCCell { state: st, ptr: 0 }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum NiGcOp {
+    /// Allocation feedback with an immediate incoming reference (reserved root)
+    /// or a temporary root (child proxy).
+    Allocate { addr: usize, incoming: bool },
+    ReadRc(usize),
+    WriteRc { addr: usize, count: u16 },
+}
+
 #[derive(Default)]
 pub struct GbgCollectorInput {
     pub feedback_valid: bool,
+    pub ni_op: Option<NiGcOp>,
+    pub claim_active: bool,
+    pub temporary_roots: Vec<usize>,
     pub feedback_bits: usize,
     pub deallocate_valid: bool,
     pub deallocate_bits: usize,
@@ -117,8 +129,13 @@ pub struct GbgCollector {
     reg_collector: Register<CollectorState>,
     gc_mem: DualPortMem<GCCell>,
     /// One unsigned incoming remote-reference count per local heap address.
-    /// Counts remain zero until the distributed reference protocol is added.
+    /// Fish transfer creates counts; release of installed proxies is deferred.
     remote_ref_counts: SinglePortMem<u16>,
+    // Synchronous one-bit mirror for the immediate-reclamation fast path.
+    // Port A checks a pending deallocation; B mirrors an RC write.
+    remote_pins: DualPortMem<bool>,
+    has_remote_pins: bool,
+    dealloc_probe: Option<usize>,
     reg_root_stage: Register<RootStage>,
     /// Address whose count is currently held at remote_ref_counts.dout().
     reg_remote_scan_addr: Register<usize>,
@@ -154,6 +171,9 @@ impl GbgCollector {
             reg_collector: Default::default(),
             gc_mem: DualPortMem::new(heap_size),
             remote_ref_counts: SinglePortMem::new(heap_size),
+            remote_pins: DualPortMem::new(heap_size),
+            has_remote_pins: false,
+            dealloc_probe: None,
             reg_root_stage: Default::default(),
             reg_remote_scan_addr: Default::default(),
             reg_free_head: Register::init(free_from),
@@ -202,12 +222,34 @@ impl GbgCollector {
     /// is included as well, even if the address is directly reused.
     ///
     /// The predicate intentionally matches `update_local`/`step_sweep`.
+    pub fn is_idle(&self) -> bool { *self.reg_collector.value() == CollectorState::Idle }
+
+    #[cfg(test)]
+    pub fn allocated(&self, addr: usize) -> bool {
+        self.gc_mem.ram.get(addr).is_some_and(|c| c.state != CellState::FreeList)
+    }
+
+    #[cfg(test)]
+    pub fn remote_count(&self, addr: usize) -> u16 { *self.remote_ref_counts.peek(addr) }
+
+    pub fn rc_read_data(&self) -> u16 { *self.remote_ref_counts.dout() }
+
+    fn temporary_pinned(&self, addr: usize) -> bool {
+        self.input.temporary_roots.contains(&addr)
+    }
+
+    fn immediate_reclaim(&self) -> bool {
+        self.deallocate_fire() && *self.reg_collector.value() != CollectorState::Mark
+            && self.input.deallocate_bits != *self.reg_sweeper.value()
+            && !self.temporary_pinned(self.input.deallocate_bits)
+            && (!self.has_remote_pins || (self.dealloc_probe == Some(self.input.deallocate_bits)
+                && !*self.remote_pins.dout_a()))
+            && !self.input.claim_active
+    }
+
     pub fn spark_reclaim_addr(&self) -> Option<usize> {
         let state = self.reg_collector.value();
-        if self.deallocate_fire()
-            && *state != CollectorState::Mark
-            && self.input.deallocate_bits != *self.reg_sweeper.value()
-        {
+        if self.immediate_reclaim() {
             return Some(self.input.deallocate_bits);
         }
         if *state == CollectorState::Sweep && !self.mutator_request() {
@@ -216,7 +258,7 @@ impl GbgCollector {
             } else {
                 self.reg_bk_reader.value()
             };
-            if read_out.state == CellState::Unmarked {
+            if read_out.state == CellState::Unmarked && !self.temporary_pinned(*self.reg_sweeper.value()) {
                 return Some(*self.reg_sweeper.value());
             }
         }
@@ -254,10 +296,7 @@ impl GbgCollector {
 
     /// draw an address from the freelist
     pub fn addr_out_bits(&self) -> usize {
-        if self.deallocate_fire()
-            && *self.reg_collector.value() != CollectorState::Mark
-            && self.input.deallocate_bits != *self.reg_sweeper.value()
-        {
+        if self.immediate_reclaim() {
             self.input.deallocate_bits
         } else {
             if *self.reg_free_drawed.value() {
@@ -277,8 +316,11 @@ impl GbgCollector {
     }
 
     pub fn deallocate_ready(&self) -> bool {
-        true
-        // false
+        // Claim and Mark may discard this optional optimization. Otherwise
+        // keep the FIFO head until its synchronous pin check has returned.
+        self.input.claim_active || *self.reg_collector.value() == CollectorState::Mark
+            || !self.has_remote_pins || !self.input.deallocate_valid
+            || self.dealloc_probe == Some(self.input.deallocate_bits)
     }
 
     pub fn deallocate_fire(&self) -> bool {
@@ -324,7 +366,8 @@ impl GbgCollector {
             } else {
                 self.reg_bk_reader.value()
             };
-            let mark_this = read_out.state == CellState::Unmarked;
+            let mark_this = read_out.state == CellState::Unmarked
+                && self.gc_mem.ram[get_ptr(&self.reg_heap_reader.value()[*self.reg_app_idx.value()])].state == CellState::Unmarked;
             let current_app = self.reg_heap_reader.value();
             if self.more_ptr(current_app) {
                 0
@@ -342,10 +385,11 @@ impl GbgCollector {
 
     /// whether there is a mutator request
     fn mutator_request(&self) -> bool {
+        if self.input.ni_op.is_some() || self.input.claim_active { return true; }
         match self.reg_collector.value() {
             // MARK state ignores deallocate requests
             CollectorState::Mark => self.addr_out_fire() || self.feedback_fire(),
-            _ => self.addr_out_fire() || self.deallocate_fire() || self.feedback_fire(),
+            _ => self.addr_out_fire() || self.input.deallocate_valid || self.feedback_fire(),
         }
     }
 
@@ -423,20 +467,21 @@ impl GbgCollector {
     fn step_idle(&mut self) {
         if !self.mutator_request() && *self.reg_free_len.value() <= self.const_gc_threshold {
             self.reg_collector.connect(&CollectorState::Root);
-            // put `main` into worklist
             self.reg_work_head.connect(&0);
-            self.reg_work_len.connect(&1);
-            self.gc_mem.write_b(
-                0,
-                GCCell {
-                    state: CellState::WorkList,
-                    ptr: 0,
-                },
-            );
             self.reg_sweeper.connect(&0);
             self.reg_monitor_idx.connect(&0);
-            self.reg_root_stage.connect(&RootStage::Program);
             self.reg_remote_scan_addr.connect(&0);
+            if self.const_sweep_from != 0 {
+                self.reg_work_len.connect(&1);
+                self.gc_mem.write_b(0, GCCell { state: CellState::WorkList, ptr: 0 });
+                self.reg_root_stage.connect(&RootStage::Program);
+            } else {
+                // A worker can have no initial heap image. Do not treat a
+                // free address zero as a permanent program root.
+                self.reg_work_len.connect(&0);
+                self.reg_root_stage.connect(&RootStage::RemoteRefs);
+                self.remote_ref_counts.read(0);
+            }
         }
     }
 
@@ -459,8 +504,10 @@ impl GbgCollector {
                 if *self.reg_sweeper.value() < self.const_sweep_from - 1 {
                     let next = *self.reg_sweeper.value() + 1;
                     self.reg_sweeper.connect(&next);
-                    self.push_to_worklist(next, *self.reg_work_head.value());
-                    self.work_len_plus_one();
+                    if self.gc_mem.ram[next].state == CellState::Unmarked {
+                        self.push_to_worklist(next, *self.reg_work_head.value());
+                        self.work_len_plus_one();
+                    }
                 } else if self.const_heap_size == 0 {
                     self.finish_root_phase();
                 } else {
@@ -477,7 +524,8 @@ impl GbgCollector {
                 // 0..const_sweep_from are already in the worklist as
                 // permanent program-image roots. Never enqueue them twice.
                 // Every other address is visited exactly once.
-                if count != 0 && addr >= self.const_sweep_from {
+                if (count != 0 || self.input.temporary_roots.contains(&addr))
+                    && self.gc_mem.ram[addr].state == CellState::Unmarked {
                     self.push_to_worklist(addr, *self.reg_work_head.value());
                     self.work_len_plus_one();
                 }
@@ -562,7 +610,8 @@ impl GbgCollector {
                 self.reg_bk_reader.value()
             };
             let current_app = self.reg_heap_reader.value();
-            let mark_this = read_out.state == CellState::Unmarked;
+            let mark_this = read_out.state == CellState::Unmarked
+                && self.gc_mem.ram[get_ptr(&self.reg_heap_reader.value()[*self.reg_app_idx.value()])].state == CellState::Unmarked;
             if mark_this {
                 // push it to worklist
                 self.push_to_worklist(
@@ -671,7 +720,7 @@ impl GbgCollector {
                 // if *self.reg_sweeper.value() == 156 {
                 //     println!("recover 156 as Unmarked");
                 // }
-            } else if read_out.state == CellState::Unmarked {
+            } else if read_out.state == CellState::Unmarked && !self.temporary_pinned(*self.reg_sweeper.value()) {
                 // push it to freelist
                 let old_head: usize = if *self.reg_free_drawed.value() {
                     self.gc_mem.dout_a().ptr
@@ -755,10 +804,7 @@ impl HwModule for GbgCollector {
         self.reg_work_drawed.connect(&false);
         self.reg_work_head.connect(&real_worklist_head);
 
-        let can_dealloc = *self.reg_collector.value() != CollectorState::Mark
-            && self.input.deallocate_bits != *self.reg_sweeper.value();
-
-        if self.deallocate_fire() && can_dealloc {
+        if self.immediate_reclaim() {
             if self.addr_out_fire() {
                 self.gc_mem
                     .write_a(self.input.deallocate_bits, no_ptr_cell(CellState::FreeList));
@@ -822,9 +868,54 @@ impl HwModule for GbgCollector {
             );
         }
 
-        // The remote-RC memory has no mutator write interface in this version.
-        // Reads are issued only while scanning Root; never replay a stale read.
+        // Start a pin lookup only if the FIFO head cannot yet be consumed.
+        // No background sweep can advance while such a request is pending.
+        self.remote_pins.input.default_input();
+        if self.input.deallocate_valid && !self.deallocate_ready() {
+            self.remote_pins.read_a(self.input.deallocate_bits);
+            self.dealloc_probe = Some(self.input.deallocate_bits);
+        } else {
+            self.dealloc_probe = None;
+        }
+
+        // NI allocation shares the bookkeeping write port with allocation feedback.
+        // The core grants only when that feedback stream is empty. RC RMW is
+        // separate clocked read and write requests; Root scan owns the RC RAM outside Idle.
         self.remote_ref_counts.input.default_input();
+        if let Some(op) = self.input.ni_op {
+            let state = self.reg_collector.value().clone();
+            match op {
+                NiGcOp::Allocate { addr, incoming } => {
+                    if self.feedback_fire() { return Err("NI/GC feedback collision".into()); }
+                    // The address comes from the exclusive free-address grant.
+                    if incoming {
+                        if state != CollectorState::Idle { return Err("reservation RC write outside Idle".into()); }
+                        self.remote_ref_counts.write(addr, 1);
+                        self.remote_pins.write_b(addr, true);
+                        self.has_remote_pins = true;
+                    }
+                    match state {
+                        CollectorState::Root | CollectorState::Mark => {
+                            self.push_to_worklist(addr, real_worklist_head);
+                            self.work_len_plus_one();
+                        }
+                        CollectorState::Sweep if addr > *self.reg_sweeper.value() =>
+                            self.gc_mem.write_b(addr, no_ptr_cell(CellState::Marked)),
+                        _ => self.gc_mem.write_b(addr, no_ptr_cell(CellState::Unmarked)),
+                    }
+                }
+                NiGcOp::ReadRc(addr) => {
+                    if state != CollectorState::Idle { return Err("RC read outside Idle".into()); }
+                    self.remote_ref_counts.read(addr);
+                }
+                NiGcOp::WriteRc { addr, count } => {
+                    if state != CollectorState::Idle { return Err("RC write outside Idle".into()); }
+                    self.remote_ref_counts.write(addr, count);
+                    self.remote_pins.write_b(addr, count != 0);
+                    self.has_remote_pins |= count != 0;
+                }
+            }
+        }
 
         // background GC work
         match self.reg_collector.value() {
@@ -886,7 +977,7 @@ impl HwModule for GbgCollector {
         }
 
         Ok(if self.stat_detail_lv >= DLV_GC1 {
-            if self.deallocate_fire() && *self.reg_collector.value() != CollectorState::Mark {
+            if self.immediate_reclaim() {
                 self.stat.immediate_reuse += 1;
             }
 
@@ -908,6 +999,7 @@ impl HwModule for GbgCollector {
         self.reg_collector.tick()?;
         self.gc_mem.tick()?;
         self.remote_ref_counts.tick()?;
+        self.remote_pins.tick()?;
         self.reg_root_stage.tick()?;
         self.reg_remote_scan_addr.tick()?;
         self.reg_free_head.tick()?;
@@ -1100,6 +1192,8 @@ mod remote_ref_root_tests {
         counts[5] = 1;
         counts[8] = u16::MAX; // any nonzero count qualifies
         gc.remote_ref_counts.image(&counts);
+        gc.remote_pins.image(&counts.iter().map(|&c| c != 0).collect());
+        gc.has_remote_pins = counts.iter().any(|&c| c != 0);
 
         run_root_phase(&mut gc);
         let roots = worklist(&gc);
@@ -1118,6 +1212,8 @@ mod remote_ref_root_tests {
         let mut counts = vec![0u16; 8];
         counts[3] = 2;
         gc.remote_ref_counts.image(&counts);
+        gc.remote_pins.image(&counts.iter().map(|&c| c != 0).collect());
+        gc.has_remote_pins = counts.iter().any(|&c| c != 0);
 
         gc.tick().unwrap(); // Idle -> Root
         gc.tick().unwrap(); // program roots -> schedule read(0)
@@ -1150,6 +1246,8 @@ mod remote_ref_root_tests {
         let mut counts = vec![0u16; 8];
         counts[3] = 1;
         gc.remote_ref_counts.image(&counts);
+        gc.remote_pins.image(&counts.iter().map(|&c| c != 0).collect());
+        gc.has_remote_pins = counts.iter().any(|&c| c != 0);
         run_root_phase(&mut gc);
         assert_eq!(worklist(&gc), vec![3, 0]);
 
@@ -1165,5 +1263,46 @@ mod remote_ref_root_tests {
         }
         assert_eq!(gc.gc_mem.ram[3].state, CellState::Unmarked);
         assert_eq!(gc.gc_mem.ram[4].state, CellState::FreeList);
+    }
+}
+
+#[cfg(test)]
+mod fish_gc_barrier_tests {
+    use super::*;
+
+    #[test]
+    fn clocked_rc_read_write_holds_idle_and_prevents_reclaim() {
+        let mut gc = GbgCollector::new(16, 3, 1.0).init_freelist();
+        gc.input.claim_active = true;
+        gc.input.ni_op = Some(NiGcOp::ReadRc(2));
+        gc.tick().unwrap();
+        assert_eq!(gc.rc_read_data(), 0);
+        assert!(gc.is_idle());
+        gc.input.ni_op = Some(NiGcOp::WriteRc { addr: 2, count: gc.rc_read_data() + 1 });
+        gc.tick().unwrap();
+        assert_eq!(gc.remote_count(2), 1);
+        assert!(gc.is_idle());
+        gc.input.ni_op = None;
+        gc.input.claim_active = false;
+        gc.input.deallocate_valid = true;
+        gc.input.deallocate_bits = 2;
+        assert_eq!(gc.spark_reclaim_addr(), None);
+        assert!(!gc.deallocate_ready());
+        gc.tick().unwrap();
+        assert!(gc.deallocate_ready());
+        assert_eq!(gc.spark_reclaim_addr(), None);
+        gc.tick().unwrap();
+        assert!(gc.allocated(2));
+    }
+
+    #[test]
+    fn active_gc_rejects_rc_access() {
+        for state in [CollectorState::Root, CollectorState::Mark, CollectorState::Sweep] {
+            let mut gc = GbgCollector::new(16, 3, 0.0).init_freelist();
+            gc.reg_collector.connect(&state);
+            gc.reg_collector.tick().unwrap();
+            gc.input.ni_op = Some(NiGcOp::ReadRc(2));
+            assert!(gc.tick().is_err());
+        }
     }
 }

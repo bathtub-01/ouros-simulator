@@ -3,8 +3,7 @@
 //!
 //! The router owns the TX-side queue (its local input FIFO). The NI only
 //! buffers RX traffic. The PE-side dispatcher currently handles only the
-//! failure-only FISH protocol and will later inject ActiveApps/FrozenApps
-//! into DHeap arbiters. This transport module deliberately does not interpret
+//! FISH protocol and installs work through DHeap. This transport module deliberately does not interpret
 //! messages, allocate proxies, or access heap memory.
 
 use crate::hardware::common::fifo::Fifo;
@@ -12,15 +11,16 @@ use crate::hardware::noc::router::{Packet, RouterPortIn, RouterPortOut};
 use crate::hw_module::{HwInput, HwModule};
 
 use super::config::NI_RX_DEPTH;
-use super::program::App;
+use super::program::{App, GlobalAddr};
 
 /// The router owns the source/destination header; a payload is a sum type.
 /// `origin` is the original fisherman: Packet.source changes on every hop.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NetworkPayload {
     App(App),
-    Fish { origin: (u8, u8), age: u16 },
-    FishFailed,
+    Fish { origin: (u8, u8), return_addr: usize, age: u16 },
+    FishFailed { return_addr: usize },
+    FishSuccess { dst: usize, src: GlobalAddr, node: App },
 }
 
 impl Default for NetworkPayload {
@@ -136,7 +136,7 @@ mod tests {
         ni.input.core.tx_valid = true;
         ni.input.core.tx_bits = NetworkFlit {
             source: (99, 99), dest: (3, 4),
-            load: NetworkPayload::Fish { origin: (0, 0), age: 2 },
+            load: NetworkPayload::Fish { origin: (0, 0), return_addr: 7, age: 2 },
         };
         ni.input.router.in_ready = false;
         assert!(!ni.core_port().tx_ready);
@@ -144,7 +144,7 @@ mod tests {
         assert!(port.in_valid);
         assert_eq!(port.in_bits.source, (1, 2));
         assert_eq!(port.in_bits.dest, (3, 4));
-        assert_eq!(port.in_bits.load, NetworkPayload::Fish { origin: (0, 0), age: 2 });
+        assert_eq!(port.in_bits.load, NetworkPayload::Fish { origin: (0, 0), return_addr: 7, age: 2 });
         ni.input.router.in_ready = true;
         assert!(ni.core_port().tx_ready);
         assert_eq!(ni.rx_len(), 0);
@@ -183,7 +183,7 @@ mod tests {
         ni.input.router.in_ready = true;
         ni.input.router.out_valid = true;
         ni.input.router.out_bits = NetworkFlit {
-            source: (0, 0), dest: (1, 1), load: NetworkPayload::FishFailed,
+            source: (0, 0), dest: (1, 1), load: NetworkPayload::FishFailed { return_addr: 7 },
         };
         ni.input.core.tx_valid = true;
         ni.input.core.tx_bits = app_flit((0, 0), 42);
@@ -193,6 +193,6 @@ mod tests {
         ni.tick().unwrap();
         let rx = ni.core_port();
         assert!(rx.rx_valid);
-        assert_eq!(rx.rx_bits.load, NetworkPayload::FishFailed);
+        assert_eq!(rx.rx_bits.load, NetworkPayload::FishFailed { return_addr: 7 });
     }
 }

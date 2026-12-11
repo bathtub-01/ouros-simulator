@@ -17,6 +17,15 @@ use std::fmt;
 #[derive(Default)]
 pub struct DrfHeapInput {
     pub start: bool,
+    pub ni_lock_a: bool,
+    pub ni_probe: Option<usize>,
+    pub ni_owns_addr: bool,
+    pub ni_install_b: bool,
+    pub ni_forward: Option<FrozenApp>,
+    pub ni_launch: Option<FrozenApp>,
+    pub reserve_thread_zero: bool,
+    pub remote_target_shared: bool,
+    pub ni_pin_write: Option<(usize, bool)>,
     pub port_a_valid: bool,
     pub port_a_bits: ActiveApp,
     pub port_b_valid: bool,
@@ -352,7 +361,12 @@ pub struct DrfHeap {
     frame_stack: [FrameStack; MAX_THREADS],
     pub heap_mem: DualPortMem<App>,
     working_heap: DualPortMem<bool>,
+    remote_pins: DualPortMem<bool>,
     holder_out: (bool, ActiveApp), // output-reg: (valid, app)
+    is_main: bool,
+    main_running: bool,
+    main_finished: bool,
+    main_boot_pending: bool,
     working: Register<bool>,       // track whether the machine is working
     arg_id: Register<usize>,
     non_exist: Register<bool>,
@@ -374,8 +388,13 @@ impl DrfHeap {
             frame_stack: std::array::from_fn(|_| Stack::new()),
             heap_mem: DualPortMem::new(heap_size),
             working_heap: DualPortMem::new(heap_size),
+            remote_pins: DualPortMem::new(heap_size),
             holder_out: Default::default(),
             working: Default::default(),
+            is_main: true,
+            main_running: false,
+            main_finished: false,
+            main_boot_pending: false,
             stat: Default::default(),
             arg_id: Default::default(),
             non_exist: Default::default(),
@@ -383,6 +402,15 @@ impl DrfHeap {
             reg_free_addr: Default::default(),
             stat_detail_lv: Default::default(),
         }
+    }
+
+    pub fn role(mut self, is_main: bool) -> Self {
+        self.is_main = is_main;
+        self
+    }
+
+    pub fn ni_probe_data(&self) -> (App, bool) {
+        (*self.heap_mem.dout_a(), *self.working_heap.dout_a())
     }
 
     /// When creating a `DrfHeap`, put a compiled program into the heap memory.
@@ -410,10 +438,12 @@ impl DrfHeap {
 
     /// This check is only a candidate filter for future stealing, not an
     /// atomic claim. GC protection and ownership transfer are still needed.
+    #[cfg(test)]
     pub fn spark_target_eligible(&self, addr: usize) -> bool {
         addr < self.heap_mem.ram.len()
             && !self.working_heap.ram[addr]
             && !is_whnf(&self.heap_mem.ram[addr])
+            && !matches!(self.heap_mem.ram[addr][0], Atom::FetchMe(_))
     }
 
     pub fn port_a_fire(&self) -> bool {
@@ -441,7 +471,16 @@ impl DrfHeap {
         fire(self.out_sub_valid(), self.input.out_sub_ready)
     }
 
+    pub fn ni_idle(&self) -> bool { *self.stm.value() == Stm::Idle && !self.main_boot_pending }
+
+    pub fn ni_can_launch(&self) -> bool {
+        self.ni_idle() && self.thread_zero_empty() && !self.holder_out.0
+    }
+
+    pub fn remote_target_shared(&self) -> bool { *self.remote_pins.dout_a() }
+
     pub fn port_a_ready(&self) -> bool {
+        if self.input.ni_lock_a { return false; }
         if self.holder_out.0 && !self.input.out_main_ready {
             return false;
         }
@@ -502,7 +541,8 @@ impl DrfHeap {
     }
 
     pub fn out_main_bits(&self) -> Result<ActiveApp, String> {
-        let target = self.heap_mem.dout_a();
+        let target_storage = if self.input.remote_target_shared { dash_app(self.heap_mem.dout_a()) } else { *self.heap_mem.dout_a() };
+        let target = &target_storage;
         if self.holder_out.0 {
             return Ok(self.holder_out.1.clone());
         }
@@ -566,7 +606,8 @@ impl DrfHeap {
             Stm::Whnf => mk_frozen(self.gen_output_whnf()?.1),
             Stm::Ia if self.get_ias1() == IAs1::ExistWHNF => {
                 let dmder = &self.holder_in.value().load;
-                let target = self.heap_mem.dout_a();
+                let target_storage = if self.input.remote_target_shared { dash_app(self.heap_mem.dout_a()) } else { *self.heap_mem.dout_a() };
+                let target = &target_storage;
                 // let (_, obig) = deref(dmder, *self.arg_id.value(), target, self.input.free_addr);
                 let (_, obig) = deref(
                     dmder,
@@ -602,9 +643,9 @@ impl DrfHeap {
         self.thread_stack[0].elements() == 0
     }
 
-    /// machine's work has been finished
+    /// Only the main PE asserts program completion; worker idleness is separate.
     pub fn done(&self) -> bool {
-        !self.working.value()
+        self.is_main && self.main_finished
     }
 
     /// search for the addr of the App, which is currently being read by DHeap
@@ -709,7 +750,10 @@ impl DrfHeap {
     fn get_ias1(&self) -> IAs1 {
         let target = self.heap_mem.dout_a();
         let stk = &self.thread_stack[self.holder_in.value().stack_idx as usize];
-        if *self.non_exist.value() {
+        if *self.non_exist.value()
+            || (matches!(target[0], Atom::FetchMe(_)) && !*self.working_heap.dout_a()) {
+            // Until retry-FETCH is wired, a remote proxy is an unresolved
+            // dependency. Park the local demander, never evaluate the proxy.
             IAs1::NoExist
         } else {
             if is_whnf(target) {
@@ -746,7 +790,8 @@ impl DrfHeap {
             .thread_stack
             .iter()
             .enumerate()
-            .any(|(idx, s)| find_free_stack(s, frame_record[idx]));
+            .any(|(idx, s)| !(idx == 0 && self.input.reserve_thread_zero)
+                && find_free_stack(s, frame_record[idx]));
         let local_stack: bool = *s1 == IAs1::ExistWHNF || *s1 == IAs1::ExistIAWorkingAtNewFrame; // NOTE
         let more_strict_args: bool = {
             match ia[0] {
@@ -806,6 +851,7 @@ impl DrfHeap {
         // always give default inputs at the beginning of a cycle
         self.heap_mem.input.default_input();
         self.working_heap.input.default_input();
+        self.remote_pins.input.default_input();
         for stk in &mut self.thread_stack {
             stk.input.default_input();
         }
@@ -906,10 +952,10 @@ impl DrfHeap {
     fn is_sensitive(&self, s1: &IAs1) -> bool {
         let sensitive1 = *s1 == IAs1::ExistIAWorkingNormal;
         let sensitive2 = *s1 == IAs1::ExistIAFresh || *s1 == IAs1::NoExist;
-        let returning_app = self.thread_stack[self.input.port_a_bits.stack_idx as usize]
-            .top()
-            .unwrap()
-            .1;
+        if self.input.ni_lock_a || !self.input.port_a_valid { return false; }
+        let Some(&(_, returning_app)) = self.thread_stack[self.input.port_a_bits.stack_idx as usize].top() else {
+            return false;
+        };
         let current_stk = &self.thread_stack[self.holder_in.value().stack_idx as usize];
         let same1 = returning_app == *self.addr_holder.value();
         let same2 = stack_cell_with(current_stk.top(), |(_, addr)| *addr == returning_app);
@@ -929,7 +975,8 @@ impl DrfHeap {
 
     fn gen_output_whnf(&self) -> Result<(App, Option<App>), String> {
         let dmder = self.heap_mem.dout_a();
-        let target = &self.holder_in.value().load;
+        let target_storage = if self.input.remote_target_shared { dash_app(&self.holder_in.value().load) } else { self.holder_in.value().load };
+        let target = &target_storage;
         // println!("addr: {}", self.heap_mem.input.port_a.addr); // use this for GC debugging
         let (arg_id, _) = select_1st_arg(dmder)?;
         // deref(dmder, arg_id, target, self.input.free_addr)
@@ -1001,7 +1048,7 @@ impl DrfHeap {
 
     /// request a free addr from the addr box
     pub fn free_addr_req(&self) -> bool {
-        self.need_split() || !self.reg_free_addr.value().0
+        !self.input.ni_owns_addr && (self.need_split() || !self.reg_free_addr.value().0)
     }
 
     /// for GC stats
@@ -1026,6 +1073,7 @@ impl DrfHeap {
 
     /// if the resolved pointer is unique, update can be avoided
     fn can_avoid_update(&self) -> bool {
+        if self.input.remote_target_shared { return false; }
         // return false;
         match self.heap_mem.dout_a()[0] {
             Atom::Ptr(_, true, _) => true,
@@ -1044,7 +1092,7 @@ impl DrfHeap {
     fn dash_when_shared(&self) -> App {
         let dmder = &self.holder_in.value().load;
         let target = self.heap_mem.dout_a();
-        if is_unique_ptr(&dmder[*self.arg_id.value()]) {
+        if !self.input.remote_target_shared && is_unique_ptr(&dmder[*self.arg_id.value()]) {
             *target
         } else {
             dash_app(target)
@@ -1052,7 +1100,7 @@ impl DrfHeap {
     }
 
     fn can_forward(&self) -> bool {
-        app_length(&self.holder_in.value().load) == 1
+        !self.input.remote_target_shared && app_length(&self.holder_in.value().load) == 1
             && matches!(self.holder_in.value().load[0], Atom::Ptr(_, true, _))
     }
 
@@ -1116,6 +1164,9 @@ impl DrfHeap {
                 //     println!("frame stk 3 popped. P4");
                 // }
                 self.write_incoming(HeapPort::A);
+                if !self.main_running && self.thread_stack.iter().map(|s| s.elements()).sum::<usize>() == 1 {
+                    self.working.connect(&false);
+                }
                 self.stm.connect(&Stm::Idle);
             }
         }
@@ -1174,7 +1225,7 @@ impl DrfHeap {
     fn step_ia(&mut self) -> Result<(), String> {
         let dmder = &self.holder_in.value().load;
         let mut updated_dmder = *dmder;
-        let target = *self.heap_mem.dout_a();
+        let target = if self.input.remote_target_shared { dash_app(self.heap_mem.dout_a()) } else { *self.heap_mem.dout_a() };
         let ias1 = self.get_ias1();
 
         match ias1 {
@@ -1216,7 +1267,8 @@ impl DrfHeap {
                     .thread_stack
                     .iter()
                     .enumerate()
-                    .find(|(idx, s)| find_free_stack(s, frame_record[*idx]))
+                    .find(|(idx, s)| !(*idx == 0 && self.input.reserve_thread_zero)
+                        && find_free_stack(s, frame_record[*idx]))
                 {
                     // FIXME: ensure using a new stack
                     if stk_id as u8 == self.holder_in.value().stack_idx {
@@ -1280,6 +1332,9 @@ impl DrfHeap {
             let addr = self.input.port_b_bits.heap_addr;
             let app = extend_to_app(&self.input.port_b_bits.load);
             self.heap_mem.write_b(addr, app);
+            if self.input.ni_install_b {
+                self.working_heap.write_b(addr, false);
+            }
 
             // if addr == 4060 {
             //     if let Some(3) = self.waited_by() {
@@ -1295,39 +1350,71 @@ impl HwModule for DrfHeap {
         self.update_prepare();
         self.gc_read_granted.connect(&false);
 
-        // start the machine (demand flag of `main`, at addr 0, need to be false.)
-        if !self.working.value() {
-            if self.input.start {
-                self.working.connect(&true);
-                // push to stack
-                self.thread_stack[0].push((false, 0));
-                self.frame_stack[0].push(Default::default());
-                // put output register
-                self.holder_out = (
-                    true,
-                    ActiveApp {
-                        stack_idx: 0,
-                        load: *self.heap_mem.dout_a(),
-                    },
-                );
-            }
-            return Ok(());
+        // A stopped core still services frozen writes, free-address staging and
+        // GC reads. Only main completion has the original stop semantics.
+        let was_working = *self.working.value();
+        if was_working && !self.main_running && self.ni_idle()
+            && self.thread_stack.iter().all(|s| s.elements() == 0)
+            && !self.holder_out.0 {
+            self.working.connect(&false);
         }
-        // stop the machine when finished
-        if self.port_a_fire() {
+        if self.is_main && self.input.start && !was_working && !self.main_finished {
+            if !self.thread_zero_empty() || self.input.reserve_thread_zero {
+                return Err("main start conflicts with thread-0 ownership".into());
+            }
+            self.main_running = true;
+            self.working.connect(&true);
+            self.thread_stack[0].push((false, 0));
+            self.frame_stack[0].push(Default::default());
+            self.working_heap.write_a(0, true);
+            self.heap_mem.read_a(0);
+            self.main_boot_pending = true;
+        } else if self.main_boot_pending {
+            self.holder_out = (true, ActiveApp { stack_idx: 0, load: *self.heap_mem.dout_a() });
+            self.main_boot_pending = false;
+        }
+        // stop main, but never mistake a stolen job for main
+        if was_working && self.main_running && self.port_a_fire() {
             // if its main in WHNF
             if self.thread_stack[0].elements() == 1
                 && self.input.port_a_bits.stack_idx == 0
                 && is_whnf(&self.input.port_a_bits.load)
             {
                 self.working.connect(&false);
+                self.main_running = false;
+                self.main_finished = true;
                 return Ok(());
             }
         }
         self.non_exist.connect(&self.input.found);
 
-        self.handle_port_a()?;
+        if was_working { self.handle_port_a()?; }
         self.handle_port_b();
+
+        if let Some(addr) = self.input.ni_probe {
+            if !self.input.ni_lock_a || !self.ni_idle() {
+                return Err("NI probe without idle A grant".into());
+            }
+            self.heap_mem.read_a(addr);
+            self.working_heap.read_a(addr);
+        }
+        if let Some(fwd) = self.input.ni_forward.clone() {
+            if !self.input.ni_lock_a || !self.ni_idle() {
+                return Err("NI forwarding write without idle A grant".into());
+            }
+            self.heap_mem.write_a(fwd.heap_addr, fwd.load);
+            self.working_heap.write_a(fwd.heap_addr, false);
+        }
+        if let Some(job) = self.input.ni_launch.clone() {
+            if !self.input.ni_lock_a || !self.ni_can_launch() {
+                return Err("NI launch without free thread 0 and idle A".into());
+            }
+            self.working.connect(&true);
+            self.thread_stack[0].push((false, job.heap_addr));
+            self.frame_stack[0].push(Default::default());
+            self.working_heap.write_a(job.heap_addr, true);
+            self.holder_out = (true, ActiveApp { stack_idx: 0, load: dash_app(&job.load) });
+        }
 
         // when port b is not locally used, grant it to GC usage
         if self.port_b_ready() && !self.input.port_b_valid && self.input.read_heap_req_valid {
@@ -1340,9 +1427,17 @@ impl HwModule for DrfHeap {
         //     println!("readout {:?} for GC", self.heap_read_bits());
         // }
 
-        if !self.reg_free_addr.value().0 || self.need_split() {
+        if !self.input.ni_owns_addr && (!self.reg_free_addr.value().0 || self.need_split()) {
             self.reg_free_addr
                 .connect(&(self.input.free_addr_valid, self.input.free_addr));
+        }
+
+        // In parallel with the next addr_holder value, fetch its pin bit.
+        // This is not necessarily the same address as the main heap RAM read
+        // (e.g. WHNF completion reads the demander).
+        self.remote_pins.read_a(self.addr_holder.input);
+        if let Some((addr, pinned)) = self.input.ni_pin_write {
+            self.remote_pins.write_b(addr, pinned);
         }
 
         // if self.out_big_drf_valid() && self.out_big_drg_bits().heap_addr == 0 {
@@ -1458,6 +1553,7 @@ impl HwModule for DrfHeap {
         }
         self.heap_mem.tick()?;
         self.working_heap.tick()?;
+        self.remote_pins.tick()?;
         self.working.tick()?;
         self.holder_in.tick()?;
         self.arg_id.tick()?;
@@ -1516,4 +1612,22 @@ mod par_tests {
         assert!(!dh.port_a_ready());
         assert!(dh.port_b_ready());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ni_probe_returns_clocked_heap_and_working_bit() {
+    let mut dh = DrfHeap::new(32).role(false);
+    let node = [Atom::Prm(AluOp::Add, false), Atom::Int(20), Atom::Int(22),
+        Atom::Nop, Atom::Nop, Atom::Nop, Atom::Nop, Atom::Nop];
+    dh.heap_mem.ram[7] = node;
+    dh.working_heap.ram[7] = true;
+    dh.input.ni_lock_a = true;
+    dh.input.ni_probe = Some(7);
+    assert_ne!(dh.ni_probe_data(), (node, true));
+    dh.tick().unwrap();
+    assert_eq!(dh.ni_probe_data(), (node, true));
+    dh.input.ni_probe = Some(8);
+    dh.tick().unwrap();
+    assert_eq!(dh.ni_probe_data(), (App::default(), false));
 }
