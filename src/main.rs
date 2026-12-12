@@ -407,6 +407,34 @@ fn run_big_prog(prog: &Program) -> Result<(), error::SimulationMode> {
     Ok(())
 }
 
+/// Trace only after all PEs and the NoC have advanced successfully. The
+/// order of lines within a cycle is presentation order, not sub-cycle timing.
+fn tick_fish_trace(mesh: &mut OurosMesh, cycle: u32) -> Result<(), error::Simulation> {
+    mesh.tick().map_err(|err| error::Simulation::StringError(format!(
+        "FISH TEST cycle {cycle}: {err}")))?;
+    for pe in &mut mesh.pes {
+        let coord = pe.coordinates();
+        for event in pe.take_fish_trace() {
+            println!("[cycle {cycle:06}] PE {coord:?} {event}");
+        }
+    }
+    Ok(())
+}
+
+fn print_fish_summary(mesh: &OurosMesh) {
+    println!("--- FISH summary (moves = donor commits, installed = fellow launches) ---");
+    for pe in &mesh.pes {
+        let s = pe.fishing.stats;
+        let p = &pe.core.spark_pool;
+        println!("PE {:?}: offered={} dropped={} queued={} launched={} forwarded={} \
+            failed_at_target={} failures_received={} unexpected_failures={} moves={} \
+            installed={} outstanding={:?} tx_pending={}",
+            pe.coordinates(), p.offered, p.dropped, p.len(), s.launched, s.forwarded,
+            s.failed_at_target, s.failures_received, s.unexpected_failures, s.successes_sent,
+            s.successes_received, pe.fishing.reservation(), pe.fishing.pending_tx().is_some());
+    }
+}
+
 /// Exercise the real par -> FISH -> MOVE -> install -> thread-0 launch path.
 /// Stop *after* a complete mesh tick so all hardware state has committed.
 fn run_fish_test(prog: &Program) -> Result<(), error::SimulationMode> {
@@ -435,46 +463,52 @@ fn run_fish_test(prog: &Program) -> Result<(), error::SimulationMode> {
             }
         }
         let mut mesh = OurosMesh::new(2, 2, pes);
+        for pe in &mut mesh.pes {
+            pe.enable_fish_trace();
+            println!("PE {:?}: role={} initial_heap_cells={}", pe.coordinates(),
+                if pe.core.is_main() { "main" } else { "fellow" },
+                if pe.core.is_main() { prog.heap_img.len() } else { 0 });
+        }
+        println!("FISH trace: cycle = completed mesh ticks; addresses are PE-local");
+        let outcome = (|| -> Result<(), error::Simulation> {
+            // Match standalone startup: one initial tick, one start pulse.
+            // All four collectors/AddrBoxes run; only (0,0) receives start.
+            tick_fish_trace(&mut mesh, 1)?;
+            mesh.pe_mut(0, 0).input.start = true;
+            tick_fish_trace(&mut mesh, 2)?;
+            mesh.pe_mut(0, 0).input.start = false;
 
-        // Match standalone startup: one initial tick, one start pulse.
-        // All four collectors/AddrBoxes run; only (0,0) receives start.
-        mesh.tick().map_err(StringError)?;
-        mesh.pe_mut(0, 0).input.start = true;
-        mesh.tick().map_err(StringError)?;
-        mesh.pe_mut(0, 0).input.start = false;
-
-        for cycle in 2..=CYCLE_LIMIT {
-            // This counter changes only after receive_success schedules
-            // ni_launch. By this point DHeap and NoC have also ticked.
-            for pe in &mesh.pes {
-                if !pe.core.is_main() && pe.fishing.stats.successes_received > 0 {
-                    if pe.core.thread_zero_empty() || pe.fishing.waiting_for_reply() {
-                        return Err(StringError(format!(
-                            "FISH TEST FAILED: PE {:?} counted a success without committed thread-0 launch",
-                            pe.coordinates(),
-                        )));
+            for cycle in 2..=CYCLE_LIMIT {
+                // This counter changes only after receive_success schedules
+                // ni_launch. By this point DHeap and NoC have also ticked.
+                for pe in &mesh.pes {
+                    if !pe.core.is_main() && pe.fishing.stats.successes_received > 0 {
+                        if pe.core.thread_zero_empty() || pe.fishing.waiting_for_reply() {
+                            return Err(StringError(format!(
+                                "FISH TEST FAILED: PE {:?} counted a success without committed thread-0 launch",
+                                pe.coordinates(),
+                            )));
+                        }
+                        return Err(error::Simulation::FishTestSucceeded {
+                            receiver: pe.coordinates(), cycle,
+                        });
                     }
-                    return Err(error::Simulation::FishTestSucceeded {
-                        receiver: pe.coordinates(), cycle,
-                    });
+                }
+                if mesh.done() {
+                    return Err(StringError(format!(
+                        "FISH TEST FAILED: main completed at cycle {cycle} before a fellow installed a spark",
+                    )));
+                }
+                if cycle < CYCLE_LIMIT {
+                    tick_fish_trace(&mut mesh, cycle + 1)?;
                 }
             }
-            if mesh.done() {
-                return Err(StringError(format!(
-                    "FISH TEST FAILED: main completed at cycle {cycle} before a fellow installed a spark",
-                )));
-            }
-            if cycle < CYCLE_LIMIT {
-                mesh.tick().map_err(|err| StringError(format!("FISH TEST cycle {}: {err}", cycle + 1)))?;
-            }
-        }
-        for pe in &mesh.pes {
-            eprintln!("PE {:?}: fish={:?}, spark_pool={}",
-                pe.coordinates(), pe.fishing.stats, pe.core.spark_pool.len());
-        }
-        Err(StringError(format!(
-            "FISH TEST FAILED: no migrated spark installed within {CYCLE_LIMIT} cycles",
-        )))
+            Err(StringError(format!(
+                "FISH TEST FAILED: no migrated spark installed within {CYCLE_LIMIT} cycles",
+            )))
+        })();
+        print_fish_summary(&mesh);
+        outcome
     };
     run().map_err(error::SimulationMode::Simulation)
 }

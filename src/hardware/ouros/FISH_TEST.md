@@ -33,3 +33,46 @@ error occurs. Timeout reports include per-PE fish statistics and spark counts.
 As with the existing CLI, reported errors do not alter the process exit code;
 look for `FISH TEST PASSED` (not just a successful process exit). This is a
 manual smoke test, not a complete distributed evaluation or a timing audit.
+
+
+## Cycle trace and statistics
+
+`fish-test` now enables the PE's host-side event recorder. The other modes
+are unchanged. The CLI drains the records after each complete mesh tick.
+Every line includes the completed-tick count and the PE coordinate. Lines
+with the same cycle number are simultaneous hardware events, printed in PE
+and event-record order, not a sequential sub-cycle execution schedule.
+
+- `FISH_LAUNCH`, `FISH_FORWARD`, `FISH_FAIL`, `MOVE_REPLY_QUEUED`:
+  controller decisions and pending-TX creation. `origin` plus its reserved
+  local address identifies an outstanding attempt; the same address can be
+  reused by later attempts.
+- `TX`, `RX`: accepted router input and NI RX FIFO handshakes respectively.
+  These are endpoint events, not individual physical router hops.
+- `SPARK_OFFER`, `SPARK_PROBE`, `SPARK_REJECT`, `SPARK_CLAIM`, `NO_SPARK`,
+  `CLAIM_ABORT`: pool insertion, synchronous read issue, validation result
+  and rejection reason, or empty/busy/saturated cases.
+- `RC_READ`, `RC_READ_RESULT`, `RC_WRITE`, `ALLOC`: clocked reference
+  accounting and address allocation. `ALLOC incoming_rc=1` reserves the
+  destination; `incoming_rc=0` allocates a child proxy.
+- `MOVE_COMMIT`, `INSTALL_BEGIN`, `PROXY_INSTALL`, `PARENT_INSTALL`,
+  `THREAD0_LAUNCH`: source forwarding cell, unpacking and destination
+  activation. `FAILURE_CONSUMED` and `SUCCESS_CONSUMED` identify replies
+  accepted by the dispatcher, rather than raw network arrival.
+
+The final summary reports per-PE spark and fish counters, outstanding
+reservation and pending TX status on either success or failure. `moves`
+counts donor commits, not necessarily transmitted packets; `installed`
+counts fellow launches. The trace records only existing signals, controller
+choices and counters. It does not issue additional simulated RAM accesses,
+consume RNG state, or modify scheduling. It is disabled by default for PEs.
+
+Address zero is valid on an initially empty heap. The GC's legacy zero-address
+warnings are retained for PEs with a nonempty program image, not fellows with
+an empty heap. No free-list layout or allocation semantics are changed.
+
+To save the trace, use e.g.:
+
+```sh
+cargo run --bin ouros-simulator --release -- --mode=fish-test --prog-name=FIBPAR 2>&1 | tee fish-trace.log
+```

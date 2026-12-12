@@ -3,6 +3,7 @@
 
 use crate::hardware::noc::router::{RouterPortIn, RouterPortOut};
 use crate::hw_module::{HwInput, HwModule};
+use std::fmt;
 
 use super::fishing::Fishing;
 use super::network_interface::{
@@ -32,6 +33,25 @@ struct Install {
     node: App,
     proxies: Vec<(usize, usize)>,
     parent_written: Option<App>,
+}
+
+// Host-side instrumentation only. No event is consulted by the protocol.
+// The CLI drains these per-edge events after a successful complete mesh tick.
+fn record(trace: &mut Option<Vec<String>>, args: fmt::Arguments<'_>) {
+    if let Some(events) = trace { events.push(args.to_string()); }
+}
+
+fn packet_desc(packet: &NetworkFlit) -> String {
+    match &packet.load {
+        NetworkPayload::Fish { origin, return_addr, age } => format!(
+            "FISH origin={origin:?}:{return_addr} age={age} sender={:?} target={:?}",
+            packet.source, packet.dest),
+        NetworkPayload::FishFailed { return_addr } => format!(
+            "FishFailed origin={:?}:{return_addr} sender={:?}", packet.dest, packet.source),
+        NetworkPayload::FishSuccess { dst, src, .. } => format!(
+            "FishSuccess src={:?}:{} dst={:?}:{dst}", src.pe, src.addr, packet.dest),
+        NetworkPayload::App(_) => "App".into(),
+    }
 }
 
 fn proxy(target: GlobalAddr) -> App {
@@ -68,6 +88,7 @@ pub struct ProcessingElement {
     probe: Option<usize>,
     start_pending: bool,
     install: Option<Install>,
+    fish_trace: Option<Vec<String>>,
 }
 
 impl ProcessingElement {
@@ -100,7 +121,15 @@ impl ProcessingElement {
             probe: None,
             start_pending: false,
             install: None,
+            fish_trace: None,
         }
+    }
+
+    /// Disabled by default; enable only in a tracing/test driver.
+    pub fn enable_fish_trace(&mut self) { self.fish_trace = Some(Vec::new()); }
+
+    pub fn take_fish_trace(&mut self) -> Vec<String> {
+        self.fish_trace.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     pub fn coordinates(&self) -> (u8, u8) { self.ni.coordinates() }
@@ -158,7 +187,10 @@ impl ProcessingElement {
             if claim.counts.len() < claim.children.len() {
                 if claim.rc_pending {
                     let count = self.core.ni_rc_data();
+                    let child = claim.children[claim.counts.len()];
+                    record(&mut self.fish_trace, format_args!("RC_READ_RESULT addr={child} count={count}"));
                     if count == u16::MAX {
+                        record(&mut self.fish_trace, format_args!("CLAIM_ABORT root={} RC saturated at {child}", claim.root));
                         self.claim = None;
                         return Ok((true, None));
                     }
@@ -199,10 +231,19 @@ impl ProcessingElement {
             self.core.input.ni_lock_a = true;
             self.core.input.ni_claim_active = true;
             let (node, working) = self.core.ni_probe_data();
-            if self.core.spark_pool.probe_valid() && !working && !is_whnf(&node)
-                && !matches!(node[0], Atom::Nop | Atom::FetchMe(_))
-                && !node.iter().any(|a| matches!(a, Atom::Ptr(_, _, true) | Atom::FetchMe(_))) {
+            let rejection = if !self.core.spark_pool.probe_valid() { Some("stale hint") }
+                else if working { Some("under evaluation") }
+                else if is_whnf(&node) { Some("WHNF") }
+                else if matches!(node[0], Atom::Nop | Atom::FetchMe(_)) { Some("empty/remote root") }
+                else if node.iter().any(|a| matches!(a, Atom::Ptr(_, _, true) | Atom::FetchMe(_))) {
+                    Some("unpublished child or remote reference")
+                } else { None };
+            if let Some(reason) = rejection {
+                record(&mut self.fish_trace, format_args!("SPARK_REJECT root={root} reason={reason}"));
+            } else {
                 let children = distinct_children(&node);
+                record(&mut self.fish_trace, format_args!(
+                    "SPARK_CLAIM root={root} origin={origin:?}:{return_addr} children={children:?} app={node:?}"));
                 self.core.input.ni_clear_spark = Some(root);
                 self.claim = Some(Claim {
                     root, node, children, next: 0, counts: Vec::new(), rc_pending: false,
@@ -212,11 +253,15 @@ impl ProcessingElement {
         }
 
         let Some(Atom::Ptr(root, _, _)) = self.core.spark_pool.front() else {
+            record(&mut self.fish_trace, format_args!("NO_SPARK origin={origin:?}:{return_addr} (pool empty)"));
             return Ok((true, None));
         };
         // Idle-only, including the probe itself. Never pin a graph after
         // sweep has begun. Leave unexamined hints queued if GC is busy.
-        if !self.core.ni_gc_idle() { return Ok((true, None)); }
+        if !self.core.ni_gc_idle() {
+            record(&mut self.fish_trace, format_args!("NO_SPARK origin={origin:?}:{return_addr} (GC busy; hints retained)"));
+            return Ok((true, None));
+        }
         self.core.input.ni_lock_a = true;
         if !self.core.ni_idle() { return Ok((false, None)); }
         // The normal frozen-App producer CAM prevents probing a cell before
@@ -254,6 +299,9 @@ impl ProcessingElement {
         }
         if is_whnf(&node) || matches!(node[0], Atom::FetchMe(_)) {
             return Err("fish success must carry fresh work".into());
+        }
+        if self.install.is_none() {
+            record(&mut self.fish_trace, format_args!("INSTALL_BEGIN src={:?}:{} dst={dst} app={node:?}", src.pe, src.addr));
         }
         let mut install = self.install.take().unwrap_or_else(|| Install {
             dst, src, node, proxies: Vec::new(), parent_written: None,
@@ -315,6 +363,13 @@ impl HwModule for ProcessingElement {
             reserve_thread_zero: self.fishing.waiting_for_reply(),
             ..Default::default()
         };
+        // Observe the actual router -> NI RX FIFO handshake, not a repeated
+        // valid level on a stalled dispatcher head.
+        if self.fish_trace.is_some() && self.ni.input.router.out_valid
+            && self.ni.router_port().out_ready
+            && !matches!(&self.ni.input.router.out_bits.load, NetworkPayload::App(_)) {
+            record(&mut self.fish_trace, format_args!("RX {}", packet_desc(&self.ni.input.router.out_bits)));
+        }
         let ni_output = self.ni.core_port();
         let incoming = ni_output.rx_valid.then(|| ni_output.rx_bits.clone());
         let fish_tx_fire = self.fishing.pending_tx().is_some() && ni_output.tx_ready;
@@ -360,14 +415,80 @@ impl HwModule for ProcessingElement {
                 launch = Some(addr);
             } else if self.core.ni_idle() { self.core.input.ni_lock_a = false; }
         }
+        if self.fish_trace.is_some() {
+            if fish_tx_fire {
+                record(&mut self.fish_trace, format_args!("TX {}", packet_desc(&tx_bits)));
+            }
+            if let Some(packet) = &fish_rx {
+                match &packet.load {
+                    NetworkPayload::FishFailed { return_addr } => {
+                        let matched = self.fishing.reservation() == Some(*return_addr);
+                        record(&mut self.fish_trace, format_args!("FAILURE_CONSUMED addr={return_addr} matched={matched}"));
+                    }
+                    NetworkPayload::FishSuccess { dst, .. } => {
+                        record(&mut self.fish_trace, format_args!("SUCCESS_CONSUMED addr={dst}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
         self.ni.input.core = CoreNetworkInput { tx_valid, tx_bits, rx_ready };
+        let before = self.fishing.stats;
         self.fishing.advance(fish_tx_fire, fish_rx, launch, claimed);
+        if self.fish_trace.is_some() {
+            let after = self.fishing.stats;
+            let kind = if after.launched != before.launched { Some("FISH_LAUNCH") }
+                else if after.forwarded != before.forwarded { Some("FISH_FORWARD") }
+                else if after.failed_at_target != before.failed_at_target { Some("FISH_FAIL") }
+                else if after.successes_sent != before.successes_sent { Some("MOVE_REPLY_QUEUED") }
+                else { None };
+            if let (Some(kind), Some(packet)) = (kind, self.fishing.pending_tx()) {
+                record(&mut self.fish_trace, format_args!("{kind} {}", packet_desc(packet)));
+            }
+        }
         Ok(())
     }
 
     fn tick_children(&mut self) -> Result<(), String> {
+        let offered_before = self.core.spark_pool.offered;
+        let dropped_before = self.core.spark_pool.dropped;
         self.core.tick()?;
         self.ni.tick()?;
+        // Inspect committed signals/counters after the edge. Never read heap
+        // RAM or issue an extra hardware operation for tracing.
+        if self.fish_trace.is_some() {
+            let pool = &self.core.spark_pool;
+            if pool.offered != offered_before {
+                record(&mut self.fish_trace, format_args!("SPARK_OFFER atom={:?} queued={} pool={}",
+                    pool.input.offer_bits, pool.dropped == dropped_before, pool.len()));
+            }
+            let input = &self.core.input;
+            if let Some(root) = input.ni_probe {
+                record(&mut self.fish_trace, format_args!("SPARK_PROBE root={root} (RAM read issued)"));
+            }
+            if let Some(op) = input.ni_gc_op {
+                match op {
+                    NiGcOp::ReadRc(addr) => record(&mut self.fish_trace, format_args!("RC_READ addr={addr}")),
+                    NiGcOp::WriteRc { addr, count } => record(&mut self.fish_trace, format_args!("RC_WRITE addr={addr} count={count}")),
+                    NiGcOp::Allocate { addr, incoming } => record(&mut self.fish_trace, format_args!("ALLOC addr={addr} incoming_rc={}", u8::from(incoming))),
+                }
+            }
+            if let Some(app) = &input.ni_forward {
+                record(&mut self.fish_trace, format_args!("MOVE_COMMIT root={} forwarding={:?}", app.heap_addr, app.load[0]));
+            }
+            if let Some(app) = &input.ni_write {
+                if input.ni_alloc {
+                    if let Atom::FetchMe(target) = app.load[0] {
+                        record(&mut self.fish_trace, format_args!("PROXY_INSTALL local={} target={:?}:{}", app.heap_addr, target.pe, target.addr));
+                    }
+                } else {
+                    record(&mut self.fish_trace, format_args!("PARENT_INSTALL addr={} app={:?}", app.heap_addr, app.load));
+                }
+            }
+            if let Some(app) = &input.ni_launch {
+                record(&mut self.fish_trace, format_args!("THREAD0_LAUNCH addr={} occupied={}", app.heap_addr, !self.core.thread_zero_empty()));
+            }
+        }
         Ok(())
     }
 }

@@ -732,7 +732,8 @@ impl GbgCollector {
                 // if *self.reg_sweeper.value() == 433 {
                 //     println!("pushing 433 to freelist!, old head: {}", old_head);
                 // }
-                if old_head == 0 {
+                // Zero is a valid heap address on an initially empty PE.
+                if self.const_sweep_from > 0 && old_head == 0 {
                     println!("old head is 0 when pushing to freelist!");
                 }
             } else if read_out.state == CellState::WorkList {
@@ -947,7 +948,8 @@ impl HwModule for GbgCollector {
         //         self.reg_sweeper.value()
         //     );
         // }
-        if self.addr_out_fire() && self.addr_out_bits() == 0 {
+        // Only PEs with an initial program image reserve address zero.
+        if self.const_sweep_from > 0 && self.addr_out_fire() && self.addr_out_bits() == 0 {
             println!(
                 "emit 0 as free addr!, 0: {:?}, state: {:?}, dout: {}, reg_head: {}, dealloc: {}, sweep {}",
                 self.gc_mem.ram[0],
@@ -1024,6 +1026,22 @@ impl HwModule for GbgCollector {
 #[cfg(test)]
 mod spark_reclamation_tests {
     use super::*;
+
+    #[test]
+    fn empty_heap_can_emit_address_zero() {
+        let mut fellow = GbgCollector::new(32, 0, 0.0).init_freelist();
+        let mut main = GbgCollector::new(32, 3, 0.0).init_freelist();
+        fellow.input.addr_out_ready = true;
+        main.input.addr_out_ready = true;
+        assert!(fellow.addr_out_fire());
+        assert!(main.addr_out_fire());
+        assert_eq!(fellow.addr_out_bits(), 0);
+        assert_eq!(main.addr_out_bits(), 3);
+        fellow.tick().unwrap();
+        main.tick().unwrap();
+        assert_eq!(fellow.addr_out_bits(), 1);
+        assert_eq!(main.addr_out_bits(), 4);
+    }
 
     #[test]
     fn immediate_reclamation_notifies_spark_pool() {

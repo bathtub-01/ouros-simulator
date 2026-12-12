@@ -247,6 +247,42 @@ mod successful_fishing_tests {
     }
 
     #[test]
+    fn tracing_observes_success_without_changing_transfer_timing() {
+        let spark = vec![Atom::Prm(AluOp::Add, false),
+            Atom::Ptr(2, false, false), Atom::Ptr(2, false, false)];
+        let mut normal = setup(spark.clone());
+        let mut traced = setup(spark);
+        for pe in &mut traced.pes { pe.enable_fish_trace(); }
+        for _ in 0..512 {
+            normal.tick().unwrap();
+            traced.tick().unwrap();
+            for (a, b) in normal.pes.iter().zip(&traced.pes) {
+                assert_eq!(a.fishing.stats.successes_received, b.fishing.stats.successes_received);
+                assert_eq!(a.fishing.stats.successes_sent, b.fishing.stats.successes_sent);
+                assert_eq!(a.fishing.reservation(), b.fishing.reservation());
+                assert_eq!(a.core.spark_pool.len(), b.core.spark_pool.len());
+                assert_eq!(a.core.thread_zero_empty(), b.core.thread_zero_empty());
+            }
+            if traced.pe(1, 0).fishing.stats.successes_received == 1 {
+                let donor = traced.pe_mut(0, 0).take_fish_trace();
+                let fellow = traced.pe_mut(1, 0).take_fish_trace();
+                for prefix in ["SPARK_PROBE", "SPARK_REJECT", "SPARK_CLAIM", "RC_READ ",
+                    "RC_READ_RESULT", "RC_WRITE", "MOVE_COMMIT", "TX FishSuccess"] {
+                    assert!(donor.iter().any(|e| e.starts_with(prefix)), "missing {prefix}");
+                }
+                for prefix in ["FISH_LAUNCH", "TX FISH", "RX FishSuccess", "INSTALL_BEGIN",
+                    "PROXY_INSTALL", "PARENT_INSTALL", "THREAD0_LAUNCH"] {
+                    assert!(fellow.iter().any(|e| e.starts_with(prefix)), "missing {prefix}");
+                }
+                assert!(traced.pe_mut(1, 0).take_fish_trace().is_empty());
+                assert!(normal.pe_mut(1, 0).take_fish_trace().is_empty());
+                return;
+            }
+        }
+        panic!("no fish success");
+    }
+
+    #[test]
     fn stolen_closed_redex_runs_to_whnf_on_thread_zero() {
         let mut mesh = setup(vec![Atom::Prm(AluOp::Add, false), Atom::Int(20), Atom::Int(22)]);
         let dst = transfer(&mut mesh);
