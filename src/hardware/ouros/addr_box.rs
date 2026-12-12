@@ -66,6 +66,11 @@ impl AddrBox {
         std::array::from_fn(|i| self.addr_regs[i].value().1)
     }
 
+    /// CAM over registered pending allocation feedback, not a RAM lookup.
+    pub fn feedback_pending_at(&self, addr: usize) -> bool {
+        self.feedback_regs.iter().any(|reg| reg.value().0 && reg.value().1 == addr)
+    }
+
     pub fn feedback_valid(&self) -> bool {
         self.feedback_regs.iter().any(|reg| reg.value().0)
             || self.any_addr_fire()

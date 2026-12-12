@@ -88,7 +88,8 @@ impl Fishing {
         excluded.sort_unstable();
         let count_excluded = if own == origin { 1 } else { 2 };
         if n <= count_excluded { return None; }
-        let mut index = (self.next_random() as usize) % (n - count_excluded);
+        // Keep the 64-bit hardware RNG reduction independent of host usize.
+        let mut index = (self.next_random() % (n - count_excluded) as u64) as usize;
         for &blocked in &excluded[..count_excluded] {
             if index >= blocked { index += 1; }
         }

@@ -17,6 +17,8 @@ impl<T: Clone + Default> HwInput for ArbiterInput<T> {}
 pub struct RArbiter<T: Clone + Default, const N: usize> {
     pub input: ArbiterInput<T>,
     priority: Register<usize>,
+    // A blocked ready/valid output must retain its chosen FIFO head.
+    held: Register<Option<usize>>,
 }
 
 impl<T: Clone + Default, const N: usize> RArbiter<T, N> {
@@ -28,6 +30,7 @@ impl<T: Clone + Default, const N: usize> RArbiter<T, N> {
                 out_ready: true,
             },
             priority: Default::default(),
+            held: Default::default(),
         }
     }
 
@@ -63,6 +66,10 @@ impl<T: Clone + Default, const N: usize> RArbiter<T, N> {
     }
 
     pub fn select(&self) -> Option<usize> {
+        if let Some(p) = *self.held.value() {
+            debug_assert!(self.input.in_valid[p], "blocked NoC input lost valid");
+            return Some(p);
+        }
         for i in 0..N {
             let port = (i + self.priority.value()) % N;
             if self.input.in_valid[port] {
@@ -75,12 +82,19 @@ impl<T: Clone + Default, const N: usize> RArbiter<T, N> {
 
 impl<T: Clone + Default, const N: usize> HwModule for RArbiter<T, N> {
     fn update_local(&mut self) -> Result<(), String> {
-        self.select().map(|p| self.priority.connect(&((p + 1) % N)));
+        let selected = self.select();
+        if self.input.out_ready {
+            if let Some(p) = selected { self.priority.connect(&((p + 1) % N)); }
+            self.held.connect(&None);
+        } else {
+            self.held.connect(&selected);
+        }
         Ok(())
     }
 
     fn tick_children(&mut self) -> std::result::Result<(), std::string::String> {
-        self.priority.tick()
+        self.priority.tick()?;
+        self.held.tick()
     }
 }
 
@@ -166,4 +180,23 @@ fn arbiter_spec() {
 
         arbiter.tick();
     }
+}
+
+#[test]
+fn round_robin_holds_selected_input_until_fire() {
+    let mut arb = RArbiter::<u32, 3>::new();
+    arb.input.in_valid[1] = true;
+    arb.input.in_bits[1] = 22;
+    arb.input.out_ready = false;
+    arb.tick().unwrap();
+    // An input with higher priority appears while output is blocked.
+    arb.input.in_valid[0] = true;
+    arb.input.in_bits[0] = 11;
+    assert_eq!(arb.select(), Some(1));
+    arb.tick().unwrap();
+    assert_eq!(arb.out_bits(arb.select()), Some(&22));
+    arb.input.out_ready = true;
+    arb.tick().unwrap();
+    arb.input.in_valid[1] = false;
+    assert_eq!(arb.select(), Some(0));
 }

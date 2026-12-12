@@ -37,7 +37,8 @@ impl<T: Default + Clone> SinglePortMem<T> {
         self.ram.splice(0..img.len(), img.clone());
     }
 
-    /// Simulator inspection; not an additional physical RAM port.
+    /// Test inspection; not an additional physical RAM port.
+    #[cfg(test)]
     pub fn peek(&self, addr: usize) -> &T { &self.ram[addr] }
 
     pub fn dout(&self) -> &T {
@@ -128,18 +129,28 @@ pub struct DualPortMem<T: Clone + Default> {
     holder_b: T,
     stat: DualPortMemStat,
     pub record_stat: bool,
+    hold_disabled: bool,
 }
 
 impl<T: Clone + Default> DualPortMem<T> {
     pub fn new(depth: usize) -> Self {
-        Self {
-            input: Default::default(),
-            ram: vec![T::default(); depth],
-            holder_a: T::default(),
-            holder_b: T::default(),
-            stat: Default::default(),
-            record_stat: Default::default(),
-        }
+    Self {
+        input: Default::default(),
+        ram: vec![T::default(); depth],
+        holder_a: T::default(),
+        holder_b: T::default(),
+        stat: Default::default(),
+        record_stat: Default::default(),
+        hold_disabled: false,
+    }
+}
+
+    /// Enabled synchronous RAM for new multi-core metadata banks. Preserve
+    /// the legacy output behaviour of established single-core memories.
+    pub fn new_clocked(depth: usize) -> Self {
+        let mut mem = Self::new(depth);
+        mem.hold_disabled = true;
+        mem
     }
 
     /// Set default contents in the ram.
@@ -227,11 +238,11 @@ impl<T: Clone + Default> HwModule for DualPortMem<T> {
             self.ram[self.input.port_b.addr] = self.input.port_b.din.clone();
         }
 
-        if !self.input.port_a.is_write {
+        if !self.input.port_a.is_write && (self.input.port_a.enable || !self.hold_disabled) {
             self.holder_a = self.ram[self.input.port_a.addr].clone();
         }
 
-        if !self.input.port_b.is_write {
+        if !self.input.port_b.is_write && (self.input.port_b.enable || !self.hold_disabled) {
             self.holder_b = self.ram[self.input.port_b.addr].clone();
         }
         Ok(())
@@ -240,4 +251,19 @@ impl<T: Clone + Default> HwModule for DualPortMem<T> {
     fn tick_children(&mut self) -> std::result::Result<(), std::string::String> {
         Ok(())
     }
+}
+
+#[test]
+fn clocked_metadata_ram_holds_disabled_read_output() {
+    let mut ram = DualPortMem::<u16>::new_clocked(4);
+    ram.write_b(2, 37);
+    ram.tick().unwrap();
+    ram.input.default_input();
+    ram.read_a(2);
+    assert_eq!(*ram.dout_a(), 0);
+    ram.tick().unwrap();
+    assert_eq!(*ram.dout_a(), 37);
+    ram.input.default_input();
+    ram.tick().unwrap();
+    assert_eq!(*ram.dout_a(), 37);
 }

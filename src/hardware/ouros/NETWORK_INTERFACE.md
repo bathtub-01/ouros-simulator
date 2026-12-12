@@ -11,14 +11,18 @@
 - `App(App)` remains raw external transport traffic and is not executed.
 
 The NI retains its RX FIFO and no TX FIFO. `Fishing` owns one pending TX
-register and at most one outstanding request. The original random routing,
+register and at most one outstanding request. Router round-robin selection
+is held across backpressure and advances only on fire. An already blocked
+raw App TX retains its mux grant until accepted; pending fish control TX
+cannot preempt it. The original random routing,
 origin exclusion and failed-probe age policy are unchanged.
 
 ## Donor: idle-only, synchronous claim
 
 Sparks are address-based hints. There is no allocation generation; an old
-FIFO entry can select a newly sparked App at the same address. The FIFO head
-is registered. The `still_spark` bit is cleared on reclaim or successful
+FIFO entry can select a newly sparked App at the same address. The FIFO uses
+an enabled synchronous two-port RAM (head read, tail write); its read-output
+register and an explicit empty/pop-last enqueue bypass supply the head. The `still_spark` bit is cleared on reclaim or successful
 validation; retiring an invalid FIFO entry alone does not clear that bit.
 
 1. If the spark FIFO is empty or GC is not Idle, forward/fail the FISH
@@ -46,7 +50,10 @@ validation; retiring an invalid FIFO entry alone does not clear that bit.
    response under router backpressure.
 
 The existing producer CAM and pending feedback/deallocation checks are
-combinational checks over bounded pipeline/FIFO state, not RAM reads.
+combinational checks over bounded pipeline/FIFO state, not RAM reads. Both
+heap publication and the corresponding GC allocation feedback must commit
+before a child RC is incremented. The NI uses the current AddrBox slot for
+the Reducer's Special-state check, not the previous cycle's input wires.
 
 ## Fisherman
 
@@ -61,9 +68,12 @@ count is known by protocol invariant.
 The success handler holds the RX head during unpacking. Allocate at most one
 proxy per distinct remote child per cycle using only the DHeap address slot,
 write proxies via B, and keep temporary roots until the parent is installed.
-Rewrite every transferred PTR into a local shared PTR. Write the rewritten
-parent via B, then activate from the retained parent register on a subsequent
-edge, without a direct heap read. The local launch sideband establishes the
+Rewrite every transferred PTR into a local shared PTR. Hold the rewritten
+parent at the lowest-priority B input, without locking A or borrowing its
+AddrBox slot. Wait for an actual B handshake; the following cycle observes
+its registered receipt and may launch from the retained parent register,
+without a direct heap read. Only new allocations reset the working bit;
+the reserved parent is already non-working. The local launch sideband establishes the
 thread-0 stack/frame/working state and emits a normal ActiveApp. Completion
 writes back WHNF and pops thread 0, allowing further fishing.
 
@@ -85,8 +95,8 @@ continues to construct a standalone main core.
   unimplemented. A demanded FetchMe parks the local thread. Successful
   moves retain remote counts conservatively until RELEASE exists.
 - Local-spark scheduling and guided fishing remain separate milestones.
-- The revised FISH path uses clocked RAM accesses. The pre-existing GC
-  bookkeeping implementation still includes simulator-only inspections;
-  this change is not an audit of every older subsystem's timing model.
-- Source-only archive: tests are supplied but were not compiled or executed
-  in the editing environment (no Cargo manifest or Rust/Verus toolchain).
+- See `MULTICORE_TIMING.md` for the clock-level contract and audit scope.
+  The new protocol and RC/GC control paths no longer inspect RAM contents
+  combinationally; initialization, tests and profiling remain host-side.
+- Source-only update: tests were not compiled or executed in the editing
+  environment (no Cargo manifest or Rust/Verus toolchain).

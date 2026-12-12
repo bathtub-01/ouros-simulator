@@ -299,9 +299,9 @@ impl Reducer {
     }
 
     /// whether an app is not emitted yet
-    pub fn found(&self) -> bool { self.found_at(self.input.search) }
+    pub fn found(&self) -> bool { self.found_at(self.input.search, self.input.free_addrs[0]) }
 
-    pub fn found_at(&self, addr: usize) -> bool {
+    pub fn found_at(&self, addr: usize, free_slot0: usize) -> bool {
         if *self.reg_big_spine_pending.value() && addr == *self.addr_regs[0].value() {
             return true;
         }
@@ -330,7 +330,7 @@ impl Reducer {
                 }
                 false
             }
-            Stm::Special => addr == self.input.free_addrs[0],
+            Stm::Special => addr == free_slot0,
             _ => false,
         }
     }

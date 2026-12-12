@@ -359,3 +359,40 @@ mod tests {
 #[cfg(test)]
 #[path = "noc_property_tests.rs"]
 mod property_tests;
+
+#[cfg(test)]
+#[test]
+fn blocked_router_output_retains_packet_when_new_contender_arrives() {
+    let mut mesh = Network::<u32>::new(3, 1);
+    let send = |net: &mut Network<u32>, src: usize, value: u32| {
+        assert!(net.local_out(src, 0).in_ready);
+        let local = &mut net.input.local[0][src];
+        local.in_valid = true;
+        local.in_bits.source = (src as u8, 0);
+        local.in_bits.dest = (1, 0);
+        local.in_bits.load = value;
+        net.tick().unwrap();
+        net.input.local[0][src].in_valid = false;
+    };
+    send(&mut mesh, 0, 11);
+    for _ in 0..8 {
+        if mesh.local_out(1, 0).out_valid { break; }
+        mesh.tick().unwrap();
+    }
+    assert!(mesh.local_out(1, 0).out_valid);
+    assert_eq!(mesh.local_out(1, 0).out_bits.load, 11);
+    send(&mut mesh, 2, 22);
+    for _ in 0..8 {
+        assert!(mesh.local_out(1, 0).out_valid);
+        assert_eq!(mesh.local_out(1, 0).out_bits.load, 11);
+        mesh.tick().unwrap();
+    }
+    mesh.input.local[0][1].out_ready = true;
+    let mut received = Vec::new();
+    for _ in 0..8 {
+        let out = mesh.local_out(1, 0);
+        if out.out_valid { received.push(out.out_bits.load); }
+        mesh.tick().unwrap();
+    }
+    assert_eq!(received, vec![11, 22]);
+}

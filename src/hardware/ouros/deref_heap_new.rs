@@ -362,6 +362,7 @@ pub struct DrfHeap {
     pub heap_mem: DualPortMem<App>,
     working_heap: DualPortMem<bool>,
     remote_pins: DualPortMem<bool>,
+    remote_pin_bypass: Register<Option<bool>>,
     holder_out: (bool, ActiveApp), // output-reg: (valid, app)
     is_main: bool,
     main_running: bool,
@@ -388,7 +389,8 @@ impl DrfHeap {
             frame_stack: std::array::from_fn(|_| Stack::new()),
             heap_mem: DualPortMem::new(heap_size),
             working_heap: DualPortMem::new(heap_size),
-            remote_pins: DualPortMem::new(heap_size),
+            remote_pins: DualPortMem::new_clocked(heap_size),
+            remote_pin_bypass: Default::default(),
             holder_out: Default::default(),
             working: Default::default(),
             is_main: true,
@@ -477,7 +479,9 @@ impl DrfHeap {
         self.ni_idle() && self.thread_zero_empty() && !self.holder_out.0
     }
 
-    pub fn remote_target_shared(&self) -> bool { *self.remote_pins.dout_a() }
+    pub fn remote_target_shared(&self) -> bool {
+        self.remote_pin_bypass.value().unwrap_or(*self.remote_pins.dout_a())
+    }
 
     pub fn port_a_ready(&self) -> bool {
         if self.input.ni_lock_a { return false; }
@@ -1435,9 +1439,16 @@ impl HwModule for DrfHeap {
         // In parallel with the next addr_holder value, fetch its pin bit.
         // This is not necessarily the same address as the main heap RAM read
         // (e.g. WHNF completion reads the demander).
-        self.remote_pins.read_a(self.addr_holder.input);
+        self.remote_pin_bypass.connect(&None);
         if let Some((addr, pinned)) = self.input.ni_pin_write {
             self.remote_pins.write_b(addr, pinned);
+            if addr == self.addr_holder.input {
+                self.remote_pin_bypass.connect(&Some(pinned));
+            } else {
+                self.remote_pins.read_a(self.addr_holder.input);
+            }
+        } else {
+            self.remote_pins.read_a(self.addr_holder.input);
         }
 
         // if self.out_big_drf_valid() && self.out_big_drg_bits().heap_addr == 0 {
@@ -1554,6 +1565,7 @@ impl HwModule for DrfHeap {
         self.heap_mem.tick()?;
         self.working_heap.tick()?;
         self.remote_pins.tick()?;
+        self.remote_pin_bypass.tick()?;
         self.working.tick()?;
         self.holder_in.tick()?;
         self.arg_id.tick()?;
@@ -1630,4 +1642,20 @@ fn ni_probe_returns_clocked_heap_and_working_bit() {
     dh.input.ni_probe = Some(8);
     dh.tick().unwrap();
     assert_eq!(dh.ni_probe_data(), (App::default(), false));
+}
+
+#[cfg(test)]
+#[test]
+fn remote_pin_lookup_forwards_simultaneous_write_at_next_edge() {
+    let mut dh = DrfHeap::new(16);
+    // addr_holder initially addresses zero; pin lookup and RC mirror write
+    // both target that cell. The result must not change until the edge.
+    dh.input.ni_pin_write = Some((0, true));
+    assert!(!dh.remote_target_shared());
+    dh.tick().unwrap();
+    assert!(dh.remote_target_shared());
+    dh.input.ni_pin_write = Some((0, false));
+    assert!(dh.remote_target_shared());
+    dh.tick().unwrap();
+    assert!(!dh.remote_target_shared());
 }

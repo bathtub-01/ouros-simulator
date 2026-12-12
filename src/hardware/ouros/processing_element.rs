@@ -32,6 +32,7 @@ struct Install {
     src: GlobalAddr,
     node: App,
     proxies: Vec<(usize, usize)>,
+    parent_pending: Option<App>,
     parent_written: Option<App>,
 }
 
@@ -87,6 +88,7 @@ pub struct ProcessingElement {
     claim: Option<Claim>,
     probe: Option<usize>,
     start_pending: bool,
+    raw_tx_held: bool, // lock the external stream across router backpressure
     install: Option<Install>,
     fish_trace: Option<Vec<String>>,
 }
@@ -120,6 +122,7 @@ impl ProcessingElement {
             claim: None,
             probe: None,
             start_pending: false,
+            raw_tx_held: false,
             install: None,
             fish_trace: None,
         }
@@ -144,10 +147,15 @@ impl ProcessingElement {
 
     /// Internal fish/control traffic takes TX priority. It is held stable by
     /// the fishing skid register while the router's input FIFO is full.
+    fn selects_fish_tx(&self) -> bool {
+        !self.raw_tx_held && self.fishing.pending_tx().is_some()
+    }
+
     fn selected_tx(&self) -> (bool, NetworkFlit) {
-        match self.fishing.pending_tx() {
-            Some(packet) => (true, packet.clone()),
-            None => (self.input.network.tx_valid, self.input.network.tx_bits.clone()),
+        if self.selects_fish_tx() {
+            (true, self.fishing.pending_tx().unwrap().clone())
+        } else {
+            (self.input.network.tx_valid, self.input.network.tx_bits.clone())
         }
     }
 
@@ -165,7 +173,7 @@ impl ProcessingElement {
     /// dispatcher, not exposed as executable Apps on this stream.
     pub fn core_network_port(&self) -> CoreNetworkOutput {
         let mut port = self.ni.core_port();
-        if self.fishing.pending_tx().is_some() { port.tx_ready = false; }
+        if self.selects_fish_tx() { port.tx_ready = false; }
         if port.rx_valid && !matches!(&port.rx_bits.load, NetworkPayload::App(_)) {
             port.rx_valid = false;
         }
@@ -200,7 +208,7 @@ impl ProcessingElement {
                 // Pipeline successive synchronous reads where possible.
                 if claim.counts.len() < claim.children.len() {
                     let child = claim.children[claim.counts.len()];
-                    if !self.core.ni_write_outstanding(child) {
+                    if !self.core.ni_write_outstanding(child) && !self.core.ni_feedback_outstanding(child) {
                         self.core.input.ni_gc_op = Some(NiGcOp::ReadRc(child));
                         claim.rc_pending = true;
                     }
@@ -266,7 +274,7 @@ impl ProcessingElement {
         if !self.core.ni_idle() { return Ok((false, None)); }
         // The normal frozen-App producer CAM prevents probing a cell before
         // its write has committed. Do not occupy A while waiting for it.
-        if self.core.ni_write_outstanding(root) {
+        if self.core.ni_write_outstanding(root) || self.core.ni_feedback_outstanding(root) {
             self.core.input.ni_lock_a = false;
             self.core.input.ni_claim_active = false;
             return Ok((false, None));
@@ -304,12 +312,17 @@ impl ProcessingElement {
             record(&mut self.fish_trace, format_args!("INSTALL_BEGIN src={:?}:{} dst={dst} app={node:?}", src.pe, src.addr));
         }
         let mut install = self.install.take().unwrap_or_else(|| Install {
-            dst, src, node, proxies: Vec::new(), parent_written: None,
+            dst, src, node, proxies: Vec::new(), parent_pending: None, parent_written: None,
         });
         if install.dst != dst || install.src != src || install.node != node {
             return Err("NI RX head changed during fish installation".into());
         }
         self.core.input.ni_temporary_roots.extend(install.proxies.iter().map(|&(_, local)| local));
+        // Observe the preceding edge's actual B handshake. A parent may
+        // wait behind local frozen writes; never launch on a mere valid.
+        if install.parent_pending.is_some() && self.core.ni_b_committed() {
+            install.parent_written = install.parent_pending.take();
+        }
         if let Some(local) = install.parent_written {
             // Thread 0 has been reserved since launch. A launch is a local
             // start sideband, not an uncontextualized network ActiveApp.
@@ -332,20 +345,20 @@ impl ProcessingElement {
             // the collector/allocator refills the slot (no grant held).
             else if self.core.ni_idle() { self.core.input.ni_lock_a = false; }
         } else {
-            self.core.input.ni_lock_a = true;
-            if self.core.ni_can_write() {
+            // The rewritten parent is a held, lowest-priority B input.
+            // No A lock or address-slot grant is needed for this write.
+            let local = install.parent_pending.unwrap_or_else(|| {
                 let mut local = node;
                 for atom in &mut local {
                     if let Atom::Ptr(remote, _, _) = *atom {
                         let addr = install.proxies.iter().find(|&&(p, _)| p == remote).unwrap().1;
-                        // Repeated pointers share one proxy; never keep a
-                        // donor's unique/new bits on a cross-core edge.
                         *atom = Atom::Ptr(addr, false, false);
                     }
                 }
-                self.core.input.ni_write = Some(FrozenApp { heap_addr: dst, load: local });
-                install.parent_written = Some(local);
-            }
+                local
+            });
+            self.core.input.ni_write = Some(FrozenApp { heap_addr: dst, load: local });
+            install.parent_pending = Some(local);
         }
         self.install = Some(install);
         Ok(false)
@@ -372,10 +385,15 @@ impl HwModule for ProcessingElement {
         }
         let ni_output = self.ni.core_port();
         let incoming = ni_output.rx_valid.then(|| ni_output.rx_bits.clone());
-        let fish_tx_fire = self.fishing.pending_tx().is_some() && ni_output.tx_ready;
+        let fish_selected = self.selects_fish_tx();
+        let fish_tx_fire = fish_selected && ni_output.tx_ready;
         let tx_available = self.fishing.tx_available(fish_tx_fire);
         // Capture old-cycle TX before advance potentially replaces the skid.
         let (tx_valid, tx_bits) = self.selected_tx();
+        if self.raw_tx_held && !tx_valid {
+            return Err("raw NI TX dropped valid under backpressure".into());
+        }
+        self.raw_tx_held = !fish_selected && tx_valid && !ni_output.tx_ready;
         let mut launch = None;
         let mut claimed = None;
         let mut fish_rx = None;
@@ -476,7 +494,7 @@ impl HwModule for ProcessingElement {
             if let Some(app) = &input.ni_forward {
                 record(&mut self.fish_trace, format_args!("MOVE_COMMIT root={} forwarding={:?}", app.heap_addr, app.load[0]));
             }
-            if let Some(app) = &input.ni_write {
+            if let Some(app) = input.ni_write.as_ref().filter(|_| self.core.ni_b_committed()) {
                 if input.ni_alloc {
                     if let Atom::FetchMe(target) = app.load[0] {
                         record(&mut self.fish_trace, format_args!("PROXY_INSTALL local={} target={:?}:{}", app.heap_addr, target.pe, target.addr));
@@ -518,4 +536,33 @@ mod claim_timing_tests {
         assert!(pe.core.input.ni_probe.is_none());
         assert!(!pe.core.input.ni_lock_a);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pending_fish_reply_does_not_preempt_blocked_raw_tx() {
+    let program = Program { heap_img: vec![vec![Atom::Int(0)]], comb_img: vec![] };
+    let mut pe = ProcessingElement::new((0, 0), &program, 0, 32, 0.0);
+    pe.configure_mesh(2, 1);
+    let raw = NetworkPayload::App([Atom::Int(7); super::config::APP_LENGTH]);
+    pe.input.network.tx_valid = true;
+    pe.input.network.tx_bits = NetworkFlit { source: (0, 0), dest: (1, 0), load: raw.clone() };
+    pe.link_router(RouterPortOut {
+        in_ready: false,
+        out_valid: true,
+        out_bits: NetworkFlit { source: (1, 0), dest: (0, 0),
+            load: NetworkPayload::Fish { origin: (1, 0), return_addr: 9, age: 0 } },
+    });
+    pe.tick().unwrap(); // blocked raw TX; FISH enters RX FIFO
+    pe.ni.input.router.out_valid = false;
+    pe.tick().unwrap(); // dispatcher queues FishFailed
+    assert!(pe.fishing.pending_tx().is_some());
+    assert_eq!(pe.router_port().in_bits.load, raw);
+    pe.ni.input.router.in_ready = true;
+    assert!(pe.core_network_port().tx_ready);
+    pe.tick().unwrap(); // accept the raw packet, not the queued fish reply
+    pe.input.network.tx_valid = false;
+    assert_eq!(pe.router_port().in_bits.load, NetworkPayload::FishFailed { return_addr: 9 });
+    pe.tick().unwrap();
+    assert!(pe.fishing.pending_tx().is_none());
 }

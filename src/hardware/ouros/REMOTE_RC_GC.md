@@ -35,13 +35,23 @@ shared/unique-pointer decisions. GC uses a separate clocked pin probe for
 an immediate-deallocation FIFO head once remote pins have been created;
 that optional event is held until the bit is available. Before any remote
 reference has been created, the original immediate-reclaim path is retained.
-GC marking sees all remote roots via its RC scan, and no new remote roots
-can be established during that collection. Sweep therefore only needs the
+Coincident mirror read/write uses explicit registered forwarding, not a
+part-specific cross-port collision mode. A new positive pin also defeats a
+same-edge optional reclamation. GC marking sees all remote roots via its RC
+scan, and no new remote roots can be established during that collection. Sweep therefore only needs the
 existing temporary-root safeguard, not a combinational remote-count lookup.
 
 This uses two extra one-bit-per-cell RAM banks, trading modest metadata
 storage for preserving the single-port count RAM and independent timing of
-DHeap and GC. The existing root scan remains O(heap size).
+DHeap and GC. The root scan remains O(heap size). It reads the bookkeeping tag through
+port A and the count through the independent single-port RC RAM in the same
+cycle, then uses those registered outputs on the next cycle. Program-image
+roots require only the tag read; their RC counts need not be scanned again.
+A competing mutator request invalidates the pending tag response and the
+collector reissues the same address when the ports are available. An
+allocation write that changes a stalled Mark/Sweep tag lookup forwards its
+new tag into the response register. During Sweep, allocation at the current
+cursor is treated as not yet swept, including NI allocations.
 
 Network RELEASE is deferred, so successful migration counts conservatively
 retain cells. Distributed cycles remain uncollected. The older Root/Mark

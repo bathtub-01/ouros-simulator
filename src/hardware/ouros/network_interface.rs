@@ -14,7 +14,7 @@ use super::config::NI_RX_DEPTH;
 use super::program::{App, GlobalAddr};
 
 /// The router owns the source/destination header; a payload is a sum type.
-/// `origin` is the original fisherman: Packet.source changes on every hop.
+/// `origin` is the original fisherman: Packet.source changes on PE forwarding, not router hops.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NetworkPayload {
     App(App),

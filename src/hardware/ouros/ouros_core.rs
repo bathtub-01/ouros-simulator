@@ -76,6 +76,8 @@ pub struct OurosCore {
     cycle_ctr: u32,
     peak_workset_size: usize,
     free_from: usize,
+    // Registered receipt of the previous edge's NI B handshake.
+    ni_b_committed: bool,
     pub input: OurosCoreInput,
     pub dheap: DrfHeap,
     gc: GbgCollector,
@@ -128,6 +130,7 @@ impl OurosCore {
             cycle_ctr: 0,
             peak_workset_size: 0,
             free_from: prog.heap_img.len(),
+            ni_b_committed: false,
             input: Default::default(),
             dheap: DrfHeap::new(heap_size)
                 .role(is_main)
@@ -206,10 +209,14 @@ impl OurosCore {
         !self.buffers_dealloc.out_valid() && !self.dheap.dealloc_valid()
     }
 
+    // Atomic allocation needs both a B write and the A/AddrBox grant.
+    // Parent publication uses the independent B handshake instead.
     pub fn ni_can_write(&self) -> bool {
         self.ni_idle() && !self.buffers_dheap_b_0.out_valid()
             && !self.buffers_dheap_b_1.out_valid()
     }
+
+    pub fn ni_b_committed(&self) -> bool { self.ni_b_committed }
 
     pub fn ni_address(&self) -> Option<usize> {
         let idx = CONSUMERS - 1;
@@ -220,9 +227,19 @@ impl OurosCore {
     }
 
     pub fn ni_write_outstanding(&self, addr: usize) -> bool {
-        self.reducer.found_at(addr)
-            || self.buffers_dheap_b_0.queue.iter().any(|a| a.heap_addr == addr)
-            || self.buffers_dheap_b_1.queue.iter().any(|a| a.heap_addr == addr)
+        self.reducer.found_at(addr, self.abox.consume_addr_bits()[0])
+            // Use the existing registered address CAMs, not the FIFO
+            // payload storage. Unlike the local dereference CAM, do not
+            // mask a same-cycle B dequeue: wait for its write to commit.
+            || self.rings_dheap_b_0.reg_bank.iter().any(|&(valid, a)| valid && a == addr)
+            || self.rings_dheap_b_1.reg_bank.iter().any(|&(valid, a)| valid && a == addr)
+    }
+
+    /// Allocation metadata must have reached GC before publishing a remote
+    /// root. These are bounded register banks (AddrBox and feedback FIFO).
+    pub fn ni_feedback_outstanding(&self, addr: usize) -> bool {
+        self.abox.feedback_pending_at(addr)
+            || self.buffers_feedback.queue.iter().any(|&a| a == addr)
     }
 
     pub fn thread_zero_empty(&self) -> bool {
@@ -334,11 +351,12 @@ impl HwModule for OurosCore {
         if self.input.ni_alloc && (!self.input.ni_lock_a || !self.ni_idle() || !self.ni_can_gc()) {
             return Err("NI allocation without idle A and GC grant".into());
         }
-        // NI write is the lowest-priority third input to the B arbiter.
-        if self.input.ni_write.is_some() && !self.ni_can_write() {
-            return Err("NI B write without grant".into());
+        // NI writes are the lowest-priority third B input. Only allocation
+        // is an atomic transaction requiring a pre-existing B/A/GC grant;
+        // a parent write holds valid until the independent B port accepts.
+        if self.input.ni_alloc && (self.input.ni_write.is_none() || !self.ni_can_write()) {
+            return Err("NI allocation without B grant".into());
         }
-        self.dheap.input.ni_install_b = self.input.ni_write.is_some();
         // this 'kind of' fixes the ring problem
         for _ in 0..2 {
             // gc control signals
@@ -454,10 +472,14 @@ impl HwModule for OurosCore {
                 }
             });
 
-            if let Some(app) = &self.input.ni_write {
-                debug_assert!(!self.arbiter_dheap_b.out_valid());
+            let ni_b_selected = !self.arbiter_dheap_b.out_valid() && self.input.ni_write.is_some();
+            // Only newly allocated cells need a working-bit reset. A
+            // reserved parent is already non-working; omitting that reset
+            // avoids conflict with A's independent working-bit port B use.
+            self.dheap.input.ni_install_b = ni_b_selected && self.input.ni_alloc;
+            if ni_b_selected {
                 self.dheap.input.port_b_valid = true;
-                self.dheap.input.port_b_bits = app.clone();
+                self.dheap.input.port_b_bits = self.input.ni_write.as_ref().unwrap().clone();
             }
 
             self.reducer.input.link(|input| {
@@ -575,6 +597,17 @@ impl HwModule for OurosCore {
                 || self.rings_dheap_b_1.found();
         }
 
+        // Validate the actual edge, not a previous-cycle ready signal. The
+        // pending NI register is retired only for an accepted B operation.
+        self.ni_b_committed = self.input.ni_write.is_some()
+            && !self.arbiter_dheap_b.out_valid() && self.dheap.port_b_fire();
+        if self.input.ni_alloc && !self.ni_b_committed {
+            return Err("NI allocation B write did not fire".into());
+        }
+        if self.input.ni_alloc && (!self.abox.consume_addr_valid()[CONSUMERS - 1]
+            || !self.abox.input.addr_consume[CONSUMERS - 1]) {
+            return Err("NI address grant did not fire".into());
+        }
         let reclaimed = self.gc.spark_reclaim_addr();
         self.spark_pool.input.unset_valid = reclaimed.is_some();
         self.spark_pool.input.unset_bits = reclaimed.unwrap_or(0);
@@ -799,4 +832,33 @@ mod spark_integration_tests {
         assert!(!core.spark_front_stealable(), "reclaimed spark must be invalid");
     }
 
+}
+
+#[cfg(test)]
+#[test]
+fn ni_parent_b_write_waits_for_local_frozen_write() {
+    let program = Program { heap_img: vec![], comb_img: vec![] };
+    let mut core = OurosCore::new_with_role(&program, 0, 32, 0.0, false);
+    let mut local = App::default();
+    local[0] = Atom::Int(7);
+    let mut incoming = App::default();
+    incoming[0] = Atom::Int(8);
+    // Test fixture: one ordinary B-buffer entry at the start of the cycle.
+    core.buffers_dheap_b_0.queue.push_back(FrozenApp { heap_addr: 3, load: local });
+    core.rings_dheap_b_0.input.in_fire = true;
+    core.rings_dheap_b_0.input.din = 3;
+    core.rings_dheap_b_0.tick().unwrap();
+    core.input.ni_write = Some(FrozenApp { heap_addr: 4, load: incoming });
+    core.tick().unwrap();
+    assert!(!core.ni_b_committed());
+    assert_eq!(core.dheap.heap_mem.ram[3], local);
+    assert_eq!(core.dheap.heap_mem.ram[4], App::default());
+    // The NI holds the identical request. A is not locked for publication.
+    assert!(!core.input.ni_lock_a);
+    core.tick().unwrap();
+    assert!(core.ni_b_committed());
+    assert_eq!(core.dheap.heap_mem.ram[4], incoming);
+    core.input.ni_write = None;
+    core.tick().unwrap();
+    assert!(!core.ni_b_committed());
 }

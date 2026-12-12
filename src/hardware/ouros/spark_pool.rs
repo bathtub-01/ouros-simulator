@@ -29,9 +29,12 @@ impl HwInput for SparkPoolInput {}
 
 pub struct SparkPool<const N: usize> {
     pub input: SparkPoolInput,
-    mem: [Atom; N],
-    front_reg: Option<Atom>,
+    // Port A reads the next head; port B writes the tail. The read output
+    // is the registered head, except for the explicit empty-FIFO bypass.
+    mem: DualPortMem<Atom>,
+    front_bypass: Option<Atom>,
     still_spark: DualPortMem<bool>,
+    probe_cleared: bool, // registered clear-over-read bypass
     head: usize,
     tail: usize,
     count: usize,
@@ -44,9 +47,10 @@ impl<const N: usize> SparkPool<N> {
         assert!(N > 0, "spark pool must have at least one entry");
         Self {
             input: Default::default(),
-            mem: [Atom::Nop; N],
-            front_reg: None,
-            still_spark: DualPortMem::new(heap_size),
+            mem: DualPortMem::new_clocked(N),
+            front_bypass: None,
+            still_spark: DualPortMem::new_clocked(heap_size),
+            probe_cleared: false,
             head: 0,
             tail: 0,
             count: 0,
@@ -62,12 +66,15 @@ impl<const N: usize> SparkPool<N> {
     /// Read FIFO entries oldest first. This lookup is not used by the GC.
     #[cfg(test)]
     pub fn search(&self, index: usize) -> Option<Atom> {
-        if index >= self.count { None } else { Some(self.mem[(self.head + index) % N]) }
+        if index >= self.count { None } else { Some(self.mem.ram[(self.head + index) % N]) }
     }
 
-    pub fn front(&self) -> Option<Atom> { self.front_reg }
+    pub fn front(&self) -> Option<Atom> {
+        if self.count == 0 { None }
+        else { Some(self.front_bypass.unwrap_or(*self.mem.dout_a())) }
+    }
 
-    pub fn probe_valid(&self) -> bool { *self.still_spark.dout_a() }
+    pub fn probe_valid(&self) -> bool { !self.probe_cleared && *self.still_spark.dout_a() }
 
     #[cfg(test)]
     pub fn still_spark(&self, addr: usize) -> bool {
@@ -102,9 +109,10 @@ impl<const N: usize> HwModule for SparkPool<N> {
         // Clearing a claimed spark is separate from retiring the FIFO head;
         // merely popping an entry does not invalidate another matching hint.
         self.still_spark.input.default_input();
+        self.mem.input.default_input();
         let pop = self.input.pop_ready && self.count > 0;
         if pop {
-            self.mem[self.head] = Atom::Nop;
+            self.front_bypass = None;
             self.head = (self.head + 1) % N;
             self.count -= 1;
         }
@@ -115,7 +123,13 @@ impl<const N: usize> HwModule for SparkPool<N> {
             // atoms (and out-of-range pointers) can be silently discarded.
             if let Atom::Ptr(addr, _, _) = self.input.offer_bits {
                 if addr < self.still_spark.ram.len() && self.count < N {
-                    self.mem[self.tail] = self.input.offer_bits;
+                    // Empty, or pop of the final old entry: forward the
+                    // incoming data into the head register, not through a
+                    // same-address RAM read/write collision.
+                    if self.count == 0 {
+                        self.front_bypass = Some(self.input.offer_bits);
+                    }
+                    self.mem.write_b(self.tail, self.input.offer_bits);
                     self.tail = (self.tail + 1) % N;
                     self.count += 1;
                     // Same-cycle GC reclamation wins. Never issue two writes
@@ -143,16 +157,28 @@ impl<const N: usize> HwModule for SparkPool<N> {
         if self.input.unset_valid && self.input.unset_bits < self.still_spark.ram.len() {
             self.still_spark.write_b(self.input.unset_bits, false);
         }
+        self.probe_cleared = false;
         if let Some(addr) = self.input.probe_addr {
             assert!(!self.input.offer_valid && self.input.claim_clear.is_none());
-            self.still_spark.read_a(addr);
+            if self.input.unset_valid && self.input.unset_bits == addr {
+                // Do not depend on device-specific dual-port collision mode.
+                self.probe_cleared = true;
+            } else {
+                self.still_spark.read_a(addr);
+            }
         }
-        // Registered head: no combinational lookup of the FIFO during a claim.
-        self.front_reg = if self.count == 0 { None } else { Some(self.mem[self.head]) };
+        // The clocked RAM holds its head output when not enabled. Only a
+        // pop exposing a previously stored entry needs a new RAM read.
+        if pop && self.count != 0 && self.front_bypass.is_none() {
+            self.mem.read_a(self.head);
+        }
         Ok(())
     }
 
-    fn tick_children(&mut self) -> Result<(), String> { self.still_spark.tick() }
+    fn tick_children(&mut self) -> Result<(), String> {
+        self.mem.tick()?;
+        self.still_spark.tick()
+    }
 }
 
 #[cfg(test)]
@@ -262,4 +288,44 @@ fn old_hint_can_select_reused_and_resparked_address() {
     assert!(pool.still_spark(3));
     assert_eq!(pool.candidate_at(0), Some(3));
     assert_eq!(pool.candidate_at(1), Some(3));
+}
+
+#[test]
+fn clocked_fifo_wrap_and_full_pop_offer() {
+    let mut pool = SparkPool::<3>::new(32);
+    for addr in 1..=3 {
+        pool.input.offer_valid = true;
+        pool.input.offer_bits = Atom::Ptr(addr, false, false);
+        pool.tick().unwrap();
+    }
+    pool.input.pop_ready = true;
+    for addr in 4..=9 {
+        assert_eq!(pool.front(), Some(Atom::Ptr(addr - 3, false, false)));
+        pool.input.offer_bits = Atom::Ptr(addr, false, false);
+        pool.tick().unwrap();
+    }
+    pool.input.offer_valid = false;
+    for addr in 7..=9 {
+        assert_eq!(pool.front(), Some(Atom::Ptr(addr, false, false)));
+        pool.tick().unwrap();
+    }
+    assert_eq!(pool.front(), None);
+}
+
+#[test]
+fn synchronous_flag_read_during_clear_returns_invalid() {
+    let mut pool = SparkPool::<2>::new(16);
+    pool.input.offer_valid = true;
+    pool.input.offer_bits = Atom::Ptr(3, false, false);
+    pool.tick().unwrap();
+    pool.input.offer_valid = false;
+    pool.input.probe_addr = Some(3);
+    pool.tick().unwrap();
+    assert!(pool.probe_valid());
+    pool.input.unset_valid = true;
+    pool.input.unset_bits = 3;
+    // The old response is still visible until this edge.
+    assert!(pool.probe_valid());
+    pool.tick().unwrap();
+    assert!(!pool.probe_valid());
 }
