@@ -1,8 +1,8 @@
 use crate::hardware::ouros::program::{AluOp, Atom, Program};
 use std::sync::LazyLock;
 use AluOp::*;
-use Atom::*; 
- 
+use Atom::*;
+
 // Combinators in this file: 7
 #[rustfmt::skip]
 pub static FIB: LazyLock<Program> = LazyLock::new(|| { Program {
@@ -10,7 +10,7 @@ pub static FIB: LazyLock<Program> = LazyLock::new(|| { Program {
         // AExp0
         vec![ // 0 
             Com(1,10),
-            Int(17),
+            Int(27),
         ], 
     ],
     comb_img: vec![

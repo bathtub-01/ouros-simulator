@@ -13,17 +13,53 @@ use std::io::prelude::*;
 use std::io::{Error, Write};
 use std::path::Path;
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
-use hardware::ouros::config::{BIG_HEAP, DLV_GC, GC_AT, HEAP_SIZE};
+use hardware::ouros::config::{BIG_HEAP, DLV_GC, GC_AT, SMALL_HEAP};
 use hardware::ouros::ouros_core::OurosCore;
 use hardware::ouros::ouros_mesh::OurosMesh;
 use hardware::ouros::processing_element::ProcessingElement;
-use hardware::ouros::program::{ActiveApp, App, Atom, Program, app_length};
+use hardware::ouros::program::{app_length, ActiveApp, App, Atom, Program};
 
 use hardware::ouros::benchmarks::{self, *};
 use hw_module::HwModule;
 
+/// Host wall-clock time, not simulated processor time.
+fn print_simulation_time(
+    name: &str,
+    pe_count: usize,
+    heap_size: usize,
+    detail_lv: u8,
+    elapsed: Duration,
+    status: &str,
+) {
+    println!(
+        "Simulation time | program={name:<12} | PEs={pe_count} | heap/PE={heap_size} | detail={detail_lv} | {status} | {:.6} s",
+        elapsed.as_secs_f64(),
+    );
+}
+
 fn simulate(
+    name: &str,
+    prog: &Program,
+    detail_lv: u8,
+    heap_size: usize,
+    gc_at: f32,
+) -> Result<(OurosCore, u32), error::Simulation> {
+    // Measure construction and all ticks, but not post-run stats or file I/O.
+    let start = Instant::now();
+    let result = simulate_inner(prog, detail_lv, heap_size, gc_at);
+    let elapsed = start.elapsed();
+    let status = match &result {
+        Ok((core, _)) if core.done() => "completed",
+        Ok(_) => "stopped",
+        Err(_) => "error",
+    };
+    print_simulation_time(name, 1, heap_size, detail_lv, elapsed, status);
+    result
+}
+
+fn simulate_inner(
     prog: &Program,
     detail_lv: u8,
     heap_size: usize,
@@ -124,7 +160,7 @@ fn percent_of(v: u32, total: u32) -> f32 {
 const DIR_SIMU_OUT: &str = "simu-out/";
 
 /// inspect a program with full stat details
-fn inspect_prog(prog: &Program) -> Result<(), error::InspectionMode> {
+fn inspect_prog(name: &str, prog: &Program) -> Result<(), error::InspectionMode> {
     let log_path = Path::new(DIR_SIMU_OUT).join("log.txt");
     let threads_path = Path::new(DIR_SIMU_OUT).join("threads.csv");
     let red_rate_path = Path::new(DIR_SIMU_OUT).join("red-rate.csv");
@@ -147,7 +183,7 @@ fn inspect_prog(prog: &Program) -> Result<(), error::InspectionMode> {
     let mut stm_dist = File::create(stm_dist_path).map_err(error::InspectionMode::InitIO)?;
 
     let (ouros, runtime_cycles) =
-        simulate(prog, u8::MAX, HEAP_SIZE, GC_AT).map_err(error::InspectionMode::Simulation)?;
+        simulate(name, prog, u8::MAX, SMALL_HEAP, GC_AT).map_err(error::InspectionMode::Simulation)?;
     let stats = ouros.get_stat();
 
     println!(
@@ -228,7 +264,7 @@ fn inspect_prog(prog: &Program) -> Result<(), error::InspectionMode> {
         log,
         "peak workset size: {} (heap size {:.2}x) | cycles on marking: {} ({:?})",
         stats.peak_workset_size,
-        (HEAP_SIZE as f32) / (stats.peak_workset_size as f32),
+        (SMALL_HEAP as f32) / (stats.peak_workset_size as f32),
         stats.gc_stat.mark_cycles,
         stats.gc_stat.mark_cycles_move
     )
@@ -372,8 +408,9 @@ fn run_benchmarks(
     let (names, benchmarks): (Vec<&str>, Vec<&LazyLock<Program>>) = vec.into_iter().unzip();
     let results: Vec<_> = benchmarks
         .par_iter()
+        .zip(names.par_iter())
         .progress_count(benchmarks.len() as u64)
-        .map(|p| simulate(p, 0, HEAP_SIZE, GC_AT))
+        .map(|(p, name)| simulate(name, p, 0, SMALL_HEAP, GC_AT))
         .collect::<Result<_, _>>()
         .map_err(error::BenchmarkingMode::Simulation)?;
 
@@ -393,9 +430,9 @@ fn run_benchmarks(
     Ok(())
 }
 
-fn run_big_prog(prog: &Program) -> Result<(), error::SimulationMode> {
+fn run_big_prog(name: &str, prog: &Program) -> Result<(), error::SimulationMode> {
     let (core, cycles) =
-        simulate(prog, 0, BIG_HEAP, GC_AT).map_err(error::SimulationMode::Simulation)?;
+        simulate(name, prog, 0, BIG_HEAP, GC_AT).map_err(error::SimulationMode::Simulation)?;
     let stat = core.get_stat();
     println!(
         "finished: {:>8} cycles {:>8} reductions {:>8} allocations {:>5} peak work set",
@@ -410,8 +447,8 @@ fn run_big_prog(prog: &Program) -> Result<(), error::SimulationMode> {
 /// Trace only after all PEs and the NoC have advanced successfully. The
 /// order of lines within a cycle is presentation order, not sub-cycle timing.
 fn tick_fish_trace(mesh: &mut OurosMesh, cycle: u32) -> Result<(), error::Simulation> {
-    mesh.tick().map_err(|err| error::Simulation::StringError(format!(
-        "FISH TEST cycle {cycle}: {err}")))?;
+    mesh.tick()
+        .map_err(|err| error::Simulation::StringError(format!("FISH TEST cycle {cycle}: {err}")))?;
     for pe in &mut mesh.pes {
         let coord = pe.coordinates();
         for event in pe.take_fish_trace() {
@@ -426,36 +463,59 @@ fn print_fish_summary(mesh: &OurosMesh) {
     for pe in &mesh.pes {
         let s = pe.fishing.stats;
         let p = &pe.core.spark_pool;
-        println!("PE {:?}: offered={} dropped={} queued={} launched={} forwarded={} \
+        println!(
+            "PE {:?}: offered={} dropped={} queued={} launched={} forwarded={} \
             failed_at_target={} failures_received={} unexpected_failures={} moves={} \
             installed={} outstanding={:?} tx_pending={}",
-            pe.coordinates(), p.offered, p.dropped, p.len(), s.launched, s.forwarded,
-            s.failed_at_target, s.failures_received, s.unexpected_failures, s.successes_sent,
-            s.successes_received, pe.fishing.reservation(), pe.fishing.pending_tx().is_some());
+            pe.coordinates(),
+            p.offered,
+            p.dropped,
+            p.len(),
+            s.launched,
+            s.forwarded,
+            s.failed_at_target,
+            s.failures_received,
+            s.unexpected_failures,
+            s.successes_sent,
+            s.successes_received,
+            pe.fishing.reservation(),
+            pe.fishing.pending_tx().is_some()
+        );
     }
 }
 
 /// Exercise the real par -> FISH -> MOVE -> install -> thread-0 launch path.
 /// Stop *after* a complete mesh tick so all hardware state has committed.
-fn run_fish_test(prog: &Program) -> Result<(), error::SimulationMode> {
+fn run_fish_test(name: &str, prog: &Program) -> Result<(), error::SimulationMode> {
     const HEAP_PER_PE: usize = 16 * 1024;
     const CYCLE_LIMIT: u32 = 100_000;
 
     let run = || -> Result<(), error::Simulation> {
         use error::Simulation::StringError;
 
-        if prog.heap_img.is_empty() || !prog.heap_img.iter().chain(prog.comb_img.iter())
-            .flatten().any(|atom| matches!(atom, Atom::Par))
+        if prog.heap_img.is_empty()
+            || !prog
+                .heap_img
+                .iter()
+                .chain(prog.comb_img.iter())
+                .flatten()
+                .any(|atom| matches!(atom, Atom::Par))
         {
             return Err(StringError(
                 "FISH TEST: missing program image or Par atom; compile FibPar.hs into \
-                 src/hardware/ouros/benchmarks/fibpar.rs (static FIBPAR)".into(),
+                 src/hardware/ouros/benchmarks/fibpar.rs (static FIBPAR)"
+                    .into(),
             ));
         }
         if prog.heap_img.len() >= HEAP_PER_PE {
-            return Err(StringError("FISH TEST: program heap image exceeds test heap".into()));
+            return Err(StringError(
+                "FISH TEST: program heap image exceeds test heap".into(),
+            ));
         }
 
+        // Include mesh construction, startup and the existing per-tick trace.
+        // Exclude the final summary and normal error/success reporting.
+        let start = Instant::now();
         let mut pes = Vec::with_capacity(4);
         for y in 0..2u8 {
             for x in 0..2u8 {
@@ -465,9 +525,16 @@ fn run_fish_test(prog: &Program) -> Result<(), error::SimulationMode> {
         let mut mesh = OurosMesh::new(2, 2, pes);
         for pe in &mut mesh.pes {
             pe.enable_fish_trace();
-            println!("PE {:?}: role={} initial_heap_cells={}", pe.coordinates(),
+            println!(
+                "PE {:?}: role={} initial_heap_cells={}",
+                pe.coordinates(),
                 if pe.core.is_main() { "main" } else { "fellow" },
-                if pe.core.is_main() { prog.heap_img.len() } else { 0 });
+                if pe.core.is_main() {
+                    prog.heap_img.len()
+                } else {
+                    0
+                }
+            );
         }
         println!("FISH trace: cycle = completed mesh ticks; addresses are PE-local");
         let outcome = (|| -> Result<(), error::Simulation> {
@@ -490,7 +557,8 @@ fn run_fish_test(prog: &Program) -> Result<(), error::SimulationMode> {
                             )));
                         }
                         return Err(error::Simulation::FishTestSucceeded {
-                            receiver: pe.coordinates(), cycle,
+                            receiver: pe.coordinates(),
+                            cycle,
                         });
                     }
                 }
@@ -507,6 +575,12 @@ fn run_fish_test(prog: &Program) -> Result<(), error::SimulationMode> {
                 "FISH TEST FAILED: no migrated spark installed within {CYCLE_LIMIT} cycles",
             )))
         })();
+        let elapsed = start.elapsed();
+        let status = match &outcome {
+            Err(error::Simulation::FishTestSucceeded { .. }) | Ok(()) => "fish-test passed",
+            Err(_) => "fish-test failed",
+        };
+        print_simulation_time(name, 4, HEAP_PER_PE, 0, elapsed, status);
         print_fish_summary(&mesh);
         outcome
     };
@@ -551,10 +625,11 @@ fn eval_gc(progs: HashMap<&str, &LazyLock<Program>>) -> Result<(), error::Garbag
     let (names, benchmarks): (Vec<&str>, Vec<&LazyLock<Program>>) = vec.into_iter().unzip();
     let results: Vec<_> = benchmarks
         .par_iter()
+        .zip(names.par_iter())
         .progress_count(benchmarks.len() as u64)
-        .map(|p| {
+        .map(|(p, name)| {
             // run a test to get gc free runtime and an approximate peak work set size
-            simulate(p, 0, BIG_HEAP, GC_AT)
+            simulate(name, p, 0, BIG_HEAP, GC_AT)
                 .map_err(error::GarbageCollectorMode::Simulation)
                 .and_then(|(c, _)| {
                     let peak_workset = c.get_stat().peak_workset_size;
@@ -572,7 +647,7 @@ fn eval_gc(progs: HashMap<&str, &LazyLock<Program>>) -> Result<(), error::Garbag
                             //     peak_workset,
                             //     (peak_workset as f32 * pt) as usize
                             // );
-                            simulate(p, DLV_GC, (peak_workset as f32 * pt) as usize, GC_AT)
+                            simulate(name, p, DLV_GC, (peak_workset as f32 * pt) as usize, GC_AT)
                                 .map_err(error::GarbageCollectorMode::Simulation)
                         })
                         .collect::<Result<Vec<(OurosCore, u32)>, error::GarbageCollectorMode>>()
@@ -716,16 +791,23 @@ fn run() -> Result<(), error::Ouros> {
             ); // ignoring TREESUM as it does not have much garbage..
 
             match parsed_args {
-                Args { mode: Some(Mode::FishTest), prog_name, .. } => {
+                Args {
+                    mode: Some(Mode::FishTest),
+                    prog_name,
+                    ..
+                } => {
                     let name = prog_name.as_deref().unwrap_or("FIBPAR");
                     let prog = if name == "FIBPAR" {
                         &FIBPAR
                     } else {
-                        *progs.get(name).ok_or_else(|| error::Initialisation::ProgramNotFound {
-                            program_name: name.to_string(),
-                        }).map_err(error::Ouros::from)?
+                        *progs
+                            .get(name)
+                            .ok_or_else(|| error::Initialisation::ProgramNotFound {
+                                program_name: name.to_string(),
+                            })
+                            .map_err(error::Ouros::from)?
                     };
-                    run_fish_test(prog).map_err(error::Ouros::SimulationMode)
+                    run_fish_test(name, prog).map_err(error::Ouros::SimulationMode)
                 }
                 Args {
                     prog_name: Some(program_name),
@@ -735,6 +817,7 @@ fn run() -> Result<(), error::Ouros> {
                     // for now the mode will be ignored if a specific program is select
                     // can have an extra check in the future to make it correct
                     run_big_prog(
+                        program_name,
                         progs
                             .get(program_name.as_str())
                             .ok_or(error::Initialisation::ProgramNotFound {
