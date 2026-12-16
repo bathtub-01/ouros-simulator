@@ -11,7 +11,7 @@ use super::network_interface::{
 };
 use super::ouros_core::{OurosCore, OurosCoreInput};
 use super::garbage_collector::NiGcOp;
-use super::program::{App, Atom, FrozenApp, GlobalAddr, Program, is_whnf};
+use super::program::{App, PackedAtom as Atom, Atom as SourceAtom, FrozenApp, GlobalAddr, Program, is_whnf};
 
 /// The source owns the App until its children are accounted for and the
 /// forwarding write and durable reply are committed on the same edge.
@@ -64,7 +64,7 @@ fn proxy(target: GlobalAddr) -> App {
 fn distinct_children(app: &App) -> Vec<usize> {
     let mut children = Vec::new();
     for atom in app {
-        if let Atom::Ptr(addr, _, _) = *atom {
+        if let Some((addr, _, _)) = atom.ptr_parts() {
             if !children.contains(&addr) { children.push(addr); }
         }
     }
@@ -242,8 +242,8 @@ impl ProcessingElement {
             let rejection = if !self.core.spark_pool.probe_valid() { Some("stale hint") }
                 else if working { Some("under evaluation") }
                 else if is_whnf(&node) { Some("WHNF") }
-                else if matches!(node[0], Atom::Nop | Atom::FetchMe(_)) { Some("empty/remote root") }
-                else if node.iter().any(|a| matches!(a, Atom::Ptr(_, _, true) | Atom::FetchMe(_))) {
+                else if node[0] == Atom::Nop || node[0].is_fetch() { Some("empty/remote root") }
+                else if node.iter().any(|a| super::program::is_new(a) || a.is_fetch()) {
                     Some("unpublished child or remote reference")
                 } else { None };
             if let Some(reason) = rejection {
@@ -260,7 +260,7 @@ impl ProcessingElement {
             }
         }
 
-        let Some(Atom::Ptr(root, _, _)) = self.core.spark_pool.front() else {
+        let Some((root, _, _)) = self.core.spark_pool.front().and_then(Atom::ptr_parts) else {
             record(&mut self.fish_trace, format_args!("NO_SPARK origin={origin:?}:{return_addr} (pool empty)"));
             return Ok((true, None));
         };
@@ -305,7 +305,7 @@ impl ProcessingElement {
         if self.fishing.reservation() != Some(dst) {
             return Err("fish success does not match a pinned reservation".into());
         }
-        if is_whnf(&node) || matches!(node[0], Atom::FetchMe(_)) {
+        if is_whnf(&node) || node[0].is_fetch() {
             return Err("fish success must carry fresh work".into());
         }
         if self.install.is_none() {
@@ -350,7 +350,7 @@ impl ProcessingElement {
             let local = install.parent_pending.unwrap_or_else(|| {
                 let mut local = node;
                 for atom in &mut local {
-                    if let Atom::Ptr(remote, _, _) = *atom {
+                    if let Some((remote, _, _)) = atom.ptr_parts() {
                         let addr = install.proxies.iter().find(|&&(p, _)| p == remote).unwrap().1;
                         *atom = Atom::Ptr(addr, false, false);
                     }
@@ -496,7 +496,7 @@ impl HwModule for ProcessingElement {
             }
             if let Some(app) = input.ni_write.as_ref().filter(|_| self.core.ni_b_committed()) {
                 if input.ni_alloc {
-                    if let Atom::FetchMe(target) = app.load[0] {
+                    if let Some(target) = app.load[0].fetch_target() {
                         record(&mut self.fish_trace, format_args!("PROXY_INSTALL local={} target={:?}:{}", app.heap_addr, target.pe, target.addr));
                     }
                 } else {
@@ -518,8 +518,8 @@ mod claim_timing_tests {
 
     #[test]
     fn busy_gc_leaves_hint_queued_without_probe() {
-        let program = Program { heap_img: vec![vec![Atom::Prm(AluOp::Add, false),
-            Atom::Int(1), Atom::Int(2)]], comb_img: vec![] };
+        let program = Program { heap_img: vec![vec![SourceAtom::Prm(AluOp::Add, false),
+            SourceAtom::Int(1), SourceAtom::Int(2)]], comb_img: vec![] };
         let mut pe = ProcessingElement::new_with_role((0, 0), &program, 0, 32, 1.0, true);
         pe.core.spark_pool.input.offer_valid = true;
         pe.core.spark_pool.input.offer_bits = Atom::Ptr(0, false, false);
@@ -541,7 +541,7 @@ mod claim_timing_tests {
 #[cfg(test)]
 #[test]
 fn pending_fish_reply_does_not_preempt_blocked_raw_tx() {
-    let program = Program { heap_img: vec![vec![Atom::Int(0)]], comb_img: vec![] };
+    let program = Program { heap_img: vec![vec![SourceAtom::Int(0)]], comb_img: vec![] };
     let mut pe = ProcessingElement::new((0, 0), &program, 0, 32, 0.0);
     pe.configure_mesh(2, 1);
     let raw = NetworkPayload::App([Atom::Int(7); super::config::APP_LENGTH]);

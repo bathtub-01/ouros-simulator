@@ -9,7 +9,7 @@
 
 use crate::hw_module::{HwInput, HwModule};
 use crate::hardware::common::DualPortMem;
-use super::program::Atom;
+use super::program::PackedAtom as Atom;
 
 #[derive(Default)]
 pub struct SparkPoolInput {
@@ -90,15 +90,15 @@ impl<const N: usize> SparkPool<N> {
 
     #[cfg(test)]
     pub fn candidate_at(&self, index: usize) -> Option<usize> {
-        match self.search(index) {
-            Some(Atom::Ptr(addr, _, _)) if self.still_spark(addr) => Some(addr),
+        match self.search(index).and_then(Atom::ptr_parts) {
+            Some((addr, _, _)) if self.still_spark(addr) => Some(addr),
             _ => None,
         }
     }
 
     /// Full pools drop new hints without backpressuring DHeap.
     pub fn offer_will_store(&self) -> bool {
-        matches!(self.input.offer_bits, Atom::Ptr(addr, _, _) if addr < self.still_spark.ram.len())
+        matches!(self.input.offer_bits.ptr_parts(), Some((addr, _, _)) if addr < self.still_spark.ram.len())
             && (self.count < N || self.input.pop_ready && self.count > 0)
     }
 }
@@ -121,7 +121,7 @@ impl<const N: usize> HwModule for SparkPool<N> {
             self.offered += 1;
             // Only heap pointers represent migratable spark roots. Other
             // atoms (and out-of-range pointers) can be silently discarded.
-            if let Atom::Ptr(addr, _, _) = self.input.offer_bits {
+            if let Some((addr, _, _)) = self.input.offer_bits.ptr_parts() {
                 if addr < self.still_spark.ram.len() && self.count < N {
                     // Empty, or pop of the final old entry: forward the
                     // incoming data into the head register, not through a

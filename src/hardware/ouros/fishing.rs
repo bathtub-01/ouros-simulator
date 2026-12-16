@@ -289,8 +289,8 @@ mod tests {
     fn successful_reply_survives_router_backpressure() {
         let mut p = Fishing::new((1, 0));
         let mut node = App::default();
-        node[0] = super::super::program::Atom::Y;
-        node[1] = super::super::program::Atom::Int(1);
+        node[0] = super::super::program::PackedAtom::Y;
+        node[1] = super::super::program::PackedAtom::Int(1);
         p.advance(false, Some(fish((0, 0), (1, 0), 0)), None, Some((3, node)));
         let packet = p.pending_tx().unwrap().clone();
         for _ in 0..16 {

@@ -14,6 +14,7 @@ use super::config::*;
 use super::deref_heap_new::{DrfHeap, DrfHeapStat};
 use super::garbage_collector::{GbgCollector, GbgCollectorStat, NiGcOp};
 use super::program::*;
+use super::program::{PackedAtom as Atom, Atom as SourceAtom};
 use super::reducer::{Reducer, ReducerStat};
 use super::spark_pool::SparkPool;
 
@@ -711,7 +712,7 @@ impl WorksetScratch {
         for (valid, app) in monitors {
             if *valid {
                 for atom in app {
-                    if let Atom::Ptr(p, _, _) = *atom {
+                    if let Some((p, _, _)) = atom.ptr_parts() {
                         if !self.visited[p] {
                             self.visited[p] = true;
                             self.stack.push(p);
@@ -723,7 +724,7 @@ impl WorksetScratch {
         while let Some(addr) = self.stack.pop() {
             count += 1;
             for atom in &ram[addr] {
-                if let Atom::Ptr(p, _, _) = *atom {
+                if let Some((p, _, _)) = atom.ptr_parts() {
                     if !self.visited[p] {
                         self.visited[p] = true;
                         self.stack.push(p);
@@ -832,8 +833,8 @@ mod spark_integration_tests {
     fn simple_par_program() -> Program {
         Program {
             heap_img: vec![
-                vec![Atom::Par, Atom::Ptr(1, false, false), Atom::Int(42)],
-                vec![Atom::Prm(AluOp::Add, false), Atom::Int(1), Atom::Int(2)],
+                vec![SourceAtom::Par, SourceAtom::Ptr(1, false, false), SourceAtom::Int(42)],
+                vec![SourceAtom::Prm(AluOp::Add, false), SourceAtom::Int(1), SourceAtom::Int(2)],
             ],
             comb_img: vec![],
         }
@@ -1018,7 +1019,7 @@ mod combinational_equivalence_tests {
 
     fn run_fib(heap_size: usize, gc_at: f32) {
         let mut prog = Program { heap_img: FIB.heap_img.clone(), comb_img: FIB.comb_img.clone() };
-        prog.heap_img[0][1] = Atom::Int(10);
+        prog.heap_img[0][1] = SourceAtom::Int(10);
         let mut cached = OurosCore::new(&prog, DLV_GC1, heap_size, gc_at);
         let mut reference = OurosCore::new(&prog, DLV_GC1, heap_size, gc_at);
         for cycle in 0..100_000 {

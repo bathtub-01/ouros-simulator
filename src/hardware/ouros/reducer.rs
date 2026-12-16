@@ -8,20 +8,16 @@
 use std::array;
 use std::cmp::max;
 
-use super::alu::compute;
 use super::program::*;
 use crate::hardware::common::{Register, SinglePortMem};
 use crate::hardware::common::comb_cache::{EdgeMemo, Memo};
 use crate::hardware::ouros::config::*;
-use crate::hardware::ouros::program::{ActiveApp, App, Atom, FrozenApp};
+use crate::hardware::ouros::program::{ActiveApp, App, PackedAtom as Atom, Atom as SourceAtom, FrozenApp};
 use crate::hardware::utils::fire;
 use crate::hw_module::{HwInput, HwModule};
 
 fn dash_atom(atom: &Atom) -> Atom {
-    match atom {
-        Atom::Ptr(p, _, false) => Atom::Ptr(*p, false, false),
-        _ => *atom,
-    }
+    atom.dashed()
 }
 
 #[derive(Default, Clone, PartialEq, Debug)]
@@ -128,16 +124,8 @@ impl Reducer {
         self.decode.app.clear();
     }
 
-    pub fn program(mut self, prog: &Vec<Vec<Atom>>) -> Self {
-        fn convert(atms: &Vec<Atom>) -> App {
-            assert!(atms.len() <= APP_LENGTH);
-            let mut app: App = std::array::from_fn(|_| Atom::Nop);
-            for (i, atm) in atms.iter().enumerate() {
-                app[i] = *atm;
-            }
-            app
-        }
-        let img = prog.iter().map(convert).collect();
+    pub fn program(mut self, prog: &[Vec<SourceAtom>]) -> Self {
+        let img: Vec<App> = prog.iter().map(|cell| pack_app(cell)).collect();
         self.comb_table.image(&img);
         self
     }
@@ -251,8 +239,8 @@ impl Reducer {
                     let r = match self.reg_stm.value() {
                         Stm::Spine | Stm::Idle => 0,
                         Stm::App => {
-                            if let Atom::Ptr(p, _, _) =
-                                self.reg_spine.value()[*self.reg_idx.value()]
+                            if let Some((p, _, _)) =
+                                self.reg_spine.value()[*self.reg_idx.value()].ptr_parts()
                             {
                                 *self.addr_regs[p + if *self.reg_big_spine_used.value() {
                                     1
@@ -261,11 +249,6 @@ impl Reducer {
                                 }]
                                 .value()
                             }
-                            //  else if let Atom::Spe(_, _, _, _, p) =
-                            //     self.reg_spine.value()[*self.reg_idx.value()]
-                            // {
-                            //     *self.addr_regs[p].value()
-                            // }
                             else {
                                 unreachable!()
                             }
@@ -375,18 +358,8 @@ impl Reducer {
                     0
                 };
                 for atm in self.reg_spine.value().iter().skip(*self.reg_idx.value()) {
-                    match atm {
-                        Atom::Ptr(p, _, true) => {
-                            if addr == *self.addr_regs[*p + used].value() {
-                                return true;
-                            }
-                        }
-                        // Atom::Spe(_, _, _, _, p) if self.is_nested(atm) => {
-                        //     if self.input.search == *self.addr_regs[*p].value() {
-                        //         return true;
-                        //     }
-                        // }
-                        _ => {}
+                    if let Some((p, _, true)) = atm.ptr_parts() {
+                        if addr == *self.addr_regs[p + used].value() { return true; }
                     }
                 }
                 false
@@ -404,29 +377,7 @@ impl Reducer {
         fire(self.input.in_valid, self.in_ready())
     }
 
-    fn get_instant(&self, c: &SpeCell) -> Result<i32, String> {
-        let in_app = &self.reg_in.value().load;
-        match c {
-            SpeCell::Arg(arg) => take_int(&in_app[arg + 1]),
-            SpeCell::Lit(i) => Ok(*i),
-        }
-    }
-
-    fn is_instant(&self, c: &SpeCell) -> bool {
-        let in_app = &self.reg_in.value().load;
-        match c {
-            SpeCell::Arg(arg) => is_int(&in_app[arg + 1]),
-            SpeCell::Lit(_) => true,
-        }
-    }
-
-    fn is_nested(&self, a: &Atom) -> bool {
-        match a {
-            Atom::Ptr(_, _, new) => *new,
-            Atom::Spe(_, _, l, r, _) => !(self.is_instant(l) && self.is_instant(r)),
-            _ => false,
-        }
-    }
+    fn is_nested(&self, a: &Atom) -> bool { is_new(a) }
 
     fn more_comb_app(&self) -> bool {
         self.decode.more_comb.get(self.decode.active, (), || self.more_app(self.comb_table.dout()))
@@ -467,18 +418,10 @@ impl Reducer {
             || {
                 let mut res = *app;
                 for atom in &mut res {
-                    match *atom {
-                        Atom::Ptr(p, _, true) => {
-                            *atom = Atom::Ptr(addresses[p + offset], true, false);
-                        }
-                        Atom::Arg(arg, unq) => {
-                            let mut value = args[arg + 1];
-                            if let Atom::Ptr(p, unique, false) = value {
-                                value = Atom::Ptr(p, unq && unique, false);
-                            }
-                            *atom = value;
-                        }
-                        _ => {}
+                    if let Some((p, _, true)) = atom.ptr_parts() {
+                        *atom = Atom::Ptr(addresses[p + offset], true, false);
+                    } else if let Some((arg, unq)) = atom.arg_parts() {
+                        *atom = args[arg + 1].with_arg_uniqueness(unq);
                     }
                 }
                 (InstKey { template: *app, args: *args, addresses, offset }, res)
@@ -492,28 +435,26 @@ impl Reducer {
             self.reg_idx.connect(&0);
             self.reg_big_spine_used.connect(&false);
 
-            match self.input.in_app.load[0] {
-                Atom::Com(arity, addr) => {
-                    self.reg_stm.connect(&Stm::Spine);
-                    self.reg_arity.connect(&arity);
-                    self.comb_table.read(addr)
+            let head = self.input.in_app.load[0];
+            if let Some((arity, addr)) = head.comb_parts() {
+                self.reg_stm.connect(&Stm::Spine);
+                self.reg_arity.connect(&arity);
+                self.comb_table.read(addr);
+            } else if let Some((_, fields, idx)) = head.con_parts() {
+                self.reg_stm.connect(&Stm::Spine);
+                if let Some((base, free_vars)) = self.input.in_app.load[fields + 1].tab_parts() {
+                    self.reg_in.input.load[0] = Atom::Com(0, base + idx);
+                    self.reg_arity.connect(&(fields as u8 + free_vars + 1));
+                    self.comb_table.read(base + idx);
+                } else {
+                    return Err("panic during step".to_string());
                 }
-                Atom::Con(_, fields, idx) => {
-                    self.reg_stm.connect(&Stm::Spine);
-                    if let Atom::Tab(base, free_vars) = self.input.in_app.load[fields + 1] {
-                        self.reg_in.input.load[0] = Atom::Com(0, base + idx);
-                        self.reg_arity.connect(&(fields as u8 + free_vars + 1));
-                        self.comb_table.read(base + idx);
-                    } else {
-                        return Err("panic during step".to_string()); // p_anic!()
-                    }
-                }
-                Atom::Y => {
-                    self.reg_app_mask.connect(&true);
-                    self.reg_stm.connect(&Stm::Special);
-                }
-                _ => return Err("panic during step".to_string()), // t_odo!(),
-            };
+            } else if head == Atom::Y {
+                self.reg_app_mask.connect(&true);
+                self.reg_stm.connect(&Stm::Special);
+            } else {
+                return Err("panic during step".to_string());
+            }
         } else {
             self.reg_stm.connect(&Stm::Idle);
         })

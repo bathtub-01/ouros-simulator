@@ -1,4 +1,4 @@
-use crate::hardware::ouros::program::{AluOp, Atom, Program, SpeCell};
+use crate::hardware::ouros::program::{AluOp, Atom, Program};
 use std::sync::LazyLock;
 use AluOp::*;
 use Atom::*;

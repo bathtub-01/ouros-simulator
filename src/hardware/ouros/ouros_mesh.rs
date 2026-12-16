@@ -97,12 +97,12 @@ impl HwModule for OurosMesh {
 mod tests {
     use super::*;
     use crate::hardware::ouros::network_interface::{NetworkFlit, NetworkPayload};
-    use crate::hardware::ouros::program::{Atom, Program};
+    use crate::hardware::ouros::program::{PackedAtom as Atom, Atom as SourceAtom, Program};
     use crate::hardware::ouros::config::APP_LENGTH;
 
     fn test_pe(x: u8, y: u8) -> ProcessingElement {
         let program = Program {
-            heap_img: vec![vec![Atom::Int(0)]],
+            heap_img: vec![vec![SourceAtom::Int(0)]],
             comb_img: vec![],
         };
         ProcessingElement::new((x, y), &program, 0, 64, 0.0)
@@ -148,11 +148,11 @@ mod tests {
 mod fishing_mesh_tests {
     use super::*;
     use crate::hardware::ouros::config::FISH_RETRY_DELAY;
-    use crate::hardware::ouros::program::{Atom, Program};
+    use crate::hardware::ouros::program::{PackedAtom as Atom, Atom as SourceAtom, Program};
 
     fn pe(x: u8) -> ProcessingElement {
         let program = Program {
-            heap_img: vec![vec![Atom::Int(0)]],
+            heap_img: vec![vec![SourceAtom::Int(0)]],
             comb_img: vec![],
         };
         ProcessingElement::new_with_role((x, 0), &program, 0, 64, 0.0, false)
@@ -204,14 +204,14 @@ mod fishing_mesh_tests {
 #[cfg(test)]
 mod successful_fishing_tests {
     use super::*;
-    use crate::hardware::ouros::program::{AluOp, Atom, Program, GlobalAddr};
+    use crate::hardware::ouros::program::{AluOp, PackedAtom as Atom, Atom as SourceAtom, Program, GlobalAddr};
 
     fn setup(spark: Vec<Atom>) -> OurosMesh {
         let donor_program = Program {
-            heap_img: vec![vec![Atom::Int(0)], spark, vec![Atom::Int(9)]],
+            heap_img: vec![vec![SourceAtom::Int(0)], spark.into_iter().map(Atom::decode).collect(), vec![SourceAtom::Int(9)]],
             comb_img: vec![],
         };
-        let receiver_program = Program { heap_img: vec![vec![Atom::Int(0)]], comb_img: vec![] };
+        let receiver_program = Program { heap_img: vec![vec![SourceAtom::Int(0)]], comb_img: vec![] };
         let mut donor = ProcessingElement::new((0, 0), &donor_program, 0, 64, 0.0);
         donor.fishing.set_enabled(false);
         // A stale head followed by a real spark, as after GC/reuse.
@@ -234,7 +234,7 @@ mod successful_fishing_tests {
                 assert!(!mesh.pe(0, 0).core.spark_pool.still_spark(1));
                 assert!(!mesh.pe(1, 0).core.thread_zero_empty());
                 assert!(!mesh.pe(1, 0).fishing.waiting_for_reply());
-                let Atom::FetchMe(GlobalAddr { pe, addr }) = mesh.pe(0, 0).core.dheap.heap_mem.ram[1][0] else {
+                let Some(GlobalAddr { pe, addr }) = mesh.pe(0, 0).core.dheap.heap_mem.ram[1][0].fetch_target() else {
                     panic!("source did not become a forwarding proxy");
                 };
                 assert_eq!(pe, (1, 0));
@@ -333,7 +333,7 @@ mod successful_fishing_tests {
             Atom::Ptr(2, true, false), Atom::Ptr(2, false, false)]);
         let dst = transfer(&mut mesh);
         let node = mesh.pe(1, 0).core.dheap.heap_mem.ram[dst];
-        let Atom::Ptr(local, false, false) = node[1] else { panic!("not a shared local pointer") };
+        let Some((local, false, false)) = node[1].ptr_parts() else { panic!("not a shared local pointer") };
         assert_eq!(node[2], node[1]);
         assert_eq!(mesh.pe(1, 0).core.dheap.heap_mem.ram[local][0],
             Atom::FetchMe(GlobalAddr { pe: (0, 0), addr: 2 }));
@@ -348,8 +348,8 @@ mod successful_fishing_tests {
 #[cfg(test)]
 #[test]
 fn only_main_kicks_and_terminates_both_collectors_supply_addresses() {
-    use super::program::{Atom, Program};
-    let program = Program { heap_img: vec![vec![Atom::Int(42)]], comb_img: vec![] };
+    use super::program::{PackedAtom as Atom, Atom as SourceAtom, Program};
+    let program = Program { heap_img: vec![vec![SourceAtom::Int(42)]], comb_img: vec![] };
     let mut mesh = OurosMesh::new(2, 1, vec![
         ProcessingElement::new((0, 0), &program, 0, 64, 0.0),
         ProcessingElement::new((1, 0), &program, 0, 64, 0.0),

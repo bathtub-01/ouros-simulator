@@ -7,6 +7,7 @@
 
 use super::config::*;
 use super::program::*;
+use super::program::{PackedAtom as Atom, Atom as SourceAtom};
 use crate::hardware::common::memory::DualPortMemStat;
 use crate::hardware::common::{DualPortMem, Register, Stack};
 use crate::hardware::common::comb_cache::{EdgeMemo, Memo};
@@ -77,9 +78,7 @@ fn find_free_stack(s: &AddrStack, target_addr: usize) -> bool {
 fn dash_app(app: &App) -> App {
     let mut res = *app;
     for atom in res.iter_mut() {
-        if let Atom::Ptr(p, _, false) = atom {
-            *atom = Atom::Ptr(*p, false, false);
-        }
+        *atom = atom.dashed();
     }
     res
 }
@@ -165,28 +164,34 @@ enum RESUMEs {
 
 /// select the first pointer to deref, returns (arg position, pointer value)
 fn select_1st_arg(app: &App) -> Result<(i32, usize), String> {
-    match app[0] {
-        Atom::Ptr(p, _, false) => Ok((0, p)),
-        Atom::Prm(_, _) => match app[1] {
-            Atom::Ptr(p, _, false) => Ok((1, p)),
-            Atom::Nop => Err(String::from("unreachable")),
-            _ => match app[2] {
-                Atom::Ptr(p, _, false) => Ok((2, p)),
-                _ => Err(String::from("unreachable")),
-            },
-        },
-        Atom::Try | Atom::Seq => match app[1] {
-            Atom::Ptr(p, _, false) => Ok((1, p)),
-            _ => Err(format!("No Ptr here: {:?}", app)),
-        },
-        _ => Err(format!("app: {:?}", app)),
+    let head = app[0];
+    if let Some((p, _, false)) = head.ptr_parts() {
+        return Ok((0, p));
     }
+    if is_prm(&head) {
+        if let Some((p, _, false)) = app[1].ptr_parts() {
+            return Ok((1, p));
+        }
+        if !is_nop(&app[1]) {
+            if let Some((p, _, false)) = app[2].ptr_parts() {
+                return Ok((2, p));
+            }
+        }
+        return Err(String::from("unreachable"));
+    }
+    if is_try(&head) || is_seq(&head) {
+        return match app[1].ptr_parts() {
+            Some((p, _, false)) => Ok((1, p)),
+            _ => Err(format!("No Ptr here: {:?}", app)),
+        };
+    }
+    Err(format!("app: {:?}", app))
 }
 
 /// select the next strict arg, returns (arg position, pointer value)
 fn select_next_arg(app: &App, current: usize) -> Result<(usize, usize), String> {
-    match app[2] {
-        Atom::Ptr(p, _, false) => Ok((2, p)),
+    match app[2].ptr_parts() {
+        Some((p, _, false)) => Ok((2, p)),
         _ => Err(String::from("unreachable")),
     }
 }
@@ -222,12 +227,12 @@ fn deref_with_sharing(app: &App, arg_id: usize, target: &App, free_addr: usize,
     }
     debug_assert!(is_ptr(&app[arg_id]));
     let app_len = app_length(app);
-    if matches!(app[0], Atom::Seq) {
+    if is_seq(&app[0]) {
         // SEQ discards the evaluated first argument and its target entirely.
         return (slice_to_app(&app[2..app_len]), None);
     }
     let target_len = app_length(target);
-    let unique = matches!(app[arg_id], Atom::Ptr(_, true, _)) && !remote_shared;
+    let unique = is_unique_ptr(&app[arg_id]) && !remote_shared;
     let suffix = &app[arg_id + 1..app_len];
     let n = arg_id + target_len + suffix.len();
     let mut head = [Atom::Nop; APP_LENGTH];
@@ -238,10 +243,7 @@ fn deref_with_sharing(app: &App, arg_id: usize, target: &App, free_addr: usize,
             dest.copy_from_slice(&target[..target_len]);
         } else {
             for (dst, atom) in dest.iter_mut().zip(&target[..target_len]) {
-                *dst = match *atom {
-                    Atom::Ptr(p, _, false) => Atom::Ptr(p, false, false),
-                    a => a,
-                };
+                *dst = atom.dashed();
             }
         }
         head[arg_id + target_len..n].copy_from_slice(suffix);
@@ -255,10 +257,7 @@ fn deref_with_sharing(app: &App, arg_id: usize, target: &App, free_addr: usize,
         let mut pos = arg_id;
         for atom in &target[..target_len] {
             let value = if !unique {
-                match *atom {
-                    Atom::Ptr(p, _, false) => Atom::Ptr(p, false, false),
-                    a => a,
-                }
+                atom.dashed()
             } else { *atom };
             if pos < APP_LENGTH { head[pos] = value; }
             else { tail[1 + pos - APP_LENGTH] = value; }
@@ -287,7 +286,7 @@ fn deref_reference(app: &App, arg_id: usize, target: &App, free_addr: usize) -> 
     //     return (res, None);
     // }
 
-    let unique = matches!(app[arg_id], Atom::Ptr(_, true, _));
+    let unique = is_unique_ptr(&app[arg_id]);
     let dashed_storage; // holds owned value if needed
     let target_dashed: &App = if unique {
         target
@@ -306,8 +305,8 @@ fn deref_reference(app: &App, arg_id: usize, target: &App, free_addr: usize) -> 
         n += src.len();
     };
 
-    match app[0] {
-        Atom::Seq /*| Atom::Try*/ => {
+    match app[0].decode() {
+        SourceAtom::Seq /*| SourceAtom::Try*/ => {
             push(&app[2..app_len]);
         }
         _ => {
@@ -341,66 +340,65 @@ fn slice_to_app(s: &[Atom]) -> App {
 
 #[test]
 fn deref_spec() {
-    use Atom::*;
     let app: App = [
-        Ptr(0, true, false),
-        Int(1),
-        Ptr(2, true, false),
-        Int(3),
-        Nop,
-        Nop,
-        Nop,
-        Nop,
+        Atom::Ptr(0, true, false),
+        Atom::Int(1),
+        Atom::Ptr(2, true, false),
+        Atom::Int(3),
+        Atom::Nop,
+        Atom::Nop,
+        Atom::Nop,
+        Atom::Nop,
     ];
     let target1: App = [
-        Ptr(11, true, false),
-        Ptr(22, true, false),
-        Ptr(33, true, false),
-        Ptr(44, true, false),
-        Ptr(55, true, false),
-        Nop,
-        Nop,
-        Nop,
+        Atom::Ptr(11, true, false),
+        Atom::Ptr(22, true, false),
+        Atom::Ptr(33, true, false),
+        Atom::Ptr(44, true, false),
+        Atom::Ptr(55, true, false),
+        Atom::Nop,
+        Atom::Nop,
+        Atom::Nop,
     ];
     let target2: App = [
-        Ptr(11, true, false),
-        Ptr(22, true, false),
-        Ptr(33, true, false),
-        Ptr(44, true, false),
-        Ptr(55, true, false),
-        Ptr(66, true, false),
-        Ptr(77, true, false),
-        Nop,
+        Atom::Ptr(11, true, false),
+        Atom::Ptr(22, true, false),
+        Atom::Ptr(33, true, false),
+        Atom::Ptr(44, true, false),
+        Atom::Ptr(55, true, false),
+        Atom::Ptr(66, true, false),
+        Atom::Ptr(77, true, false),
+        Atom::Nop,
     ];
     let res1: App = [
-        Ptr(0, true, false),
-        Int(1),
-        Ptr(11, true, false),
-        Ptr(22, true, false),
-        Ptr(33, true, false),
-        Ptr(44, true, false),
-        Ptr(55, true, false),
-        Int(3),
+        Atom::Ptr(0, true, false),
+        Atom::Int(1),
+        Atom::Ptr(11, true, false),
+        Atom::Ptr(22, true, false),
+        Atom::Ptr(33, true, false),
+        Atom::Ptr(44, true, false),
+        Atom::Ptr(55, true, false),
+        Atom::Int(3),
     ];
     let res2_1: App = [
-        Ptr(11, true, false),
-        Ptr(22, true, false),
-        Ptr(33, true, false),
-        Ptr(44, true, false),
-        Ptr(55, true, false),
-        Ptr(66, true, false),
-        Ptr(77, true, false),
-        Int(1),
+        Atom::Ptr(11, true, false),
+        Atom::Ptr(22, true, false),
+        Atom::Ptr(33, true, false),
+        Atom::Ptr(44, true, false),
+        Atom::Ptr(55, true, false),
+        Atom::Ptr(66, true, false),
+        Atom::Ptr(77, true, false),
+        Atom::Int(1),
     ];
     let res2_2: App = [
-        Ptr(42, true, false),
-        Ptr(2, true, false),
-        Int(3),
-        Nop,
-        Nop,
-        Nop,
-        Nop,
-        Nop,
+        Atom::Ptr(42, true, false),
+        Atom::Ptr(2, true, false),
+        Atom::Int(3),
+        Atom::Nop,
+        Atom::Nop,
+        Atom::Nop,
+        Atom::Nop,
+        Atom::Nop,
     ];
     assert_eq!(deref(&app, 2, &target1, 42), (res1, None));
     assert_eq!(deref(&app, 0, &target2, 42), (res2_2, Some(res2_1)));
@@ -536,17 +534,8 @@ impl DrfHeap {
     }
 
     /// When creating a `DrfHeap`, put a compiled program into the heap memory.
-    pub fn program(mut self, prog: &Vec<Vec<Atom>>) -> Self {
-        fn convert(atms: &Vec<Atom>) -> App {
-            assert!(atms.len() <= APP_LENGTH);
-            let mut app: App = std::array::from_fn(|_| Atom::Nop);
-            for (i, atm) in atms.iter().enumerate() {
-                app[i] = *atm;
-            }
-            app
-        }
-        // convert Vec<Vec<Atom>> to Vec<HeapCell>
-        let img: Vec<App> = prog.iter().map(convert).collect();
+    pub fn program(mut self, prog: &[Vec<SourceAtom>]) -> Self {
+        let img: Vec<App> = prog.iter().map(|cell| pack_app(cell)).collect();
         self.heap_mem.image(&img);
         self
     }
@@ -565,7 +554,7 @@ impl DrfHeap {
         addr < self.heap_mem.ram.len()
             && !self.working_heap.ram[addr]
             && !is_whnf(&self.heap_mem.ram[addr])
-            && !matches!(self.heap_mem.ram[addr][0], Atom::FetchMe(_))
+            && !self.heap_mem.ram[addr][0].is_fetch()
     }
 
     pub fn port_a_fire(&self) -> bool {
@@ -878,7 +867,7 @@ impl DrfHeap {
         let target = self.heap_mem.dout_a();
         let stk = &self.thread_stack[self.holder_in.value().stack_idx as usize];
         if *self.non_exist.value()
-            || (matches!(target[0], Atom::FetchMe(_)) && !*self.working_heap.dout_a()) {
+            || (target[0].is_fetch() && !*self.working_heap.dout_a()) {
             // Until retry-FETCH is wired, a remote proxy is an unresolved
             // dependency. Park the local demander, never evaluate the proxy.
             IAs1::NoExist
@@ -925,13 +914,10 @@ impl DrfHeap {
                 && find_free_stack(s, frame_record[idx]));
         let local_stack: bool = *s1 == IAs1::ExistWHNF || *s1 == IAs1::ExistIAWorkingAtNewFrame; // NOTE
         let more_strict_args: bool = {
-            match ia[0] {
-                Atom::Ptr(_, _, _) | Atom::Seq => false,
-                Atom::Prm(_, _) => *self.arg_id.value() == 1 && is_ptr(&ia[2]),
-                Atom::Try => *self.arg_id.value() == 1 && *s1 != IAs1::ExistWHNF,
-                // more on this to support strict args in the future
-                _ => unreachable!(),
-            }
+            if is_ptr(&ia[0]) || is_seq(&ia[0]) { false }
+            else if is_prm(&ia[0]) { *self.arg_id.value() == 1 && is_ptr(&ia[2]) }
+            else if is_try(&ia[0]) { *self.arg_id.value() == 1 && *s1 != IAs1::ExistWHNF }
+            else { unreachable!() }
         };
 
         if more_strict_args && local_stack {
@@ -1217,18 +1203,12 @@ impl DrfHeap {
     fn can_avoid_update(&self) -> bool {
         if self.input.remote_target_shared { return false; }
         // return false;
-        match self.heap_mem.dout_a()[0] {
-            Atom::Ptr(_, true, _) => true,
-            Atom::Prm(_, _) => match &self.heap_mem.dout_a()[1] {
-                Atom::Ptr(_, unique, _) => *unique,
-                _ => matches!(&self.heap_mem.dout_a()[2], Atom::Ptr(_, true, _)),
-            },
-            Atom::Seq => match &self.heap_mem.dout_a()[1] {
-                Atom::Ptr(_, unique, _) => *unique,
-                _ => false,
-            },
-            _ => false,
-        }
+        let app = self.heap_mem.dout_a();
+        if is_unique_ptr(&app[0]) { true }
+        else if is_prm(&app[0]) {
+            if is_ptr(&app[1]) { is_unique_ptr(&app[1]) } else { is_unique_ptr(&app[2]) }
+        } else if is_seq(&app[0]) { is_unique_ptr(&app[1]) }
+        else { false }
     }
 
     fn dash_when_shared(&self) -> App {
@@ -1243,7 +1223,7 @@ impl DrfHeap {
 
     fn can_forward(&self) -> bool {
         !self.input.remote_target_shared && app_length(&self.holder_in.value().load) == 1
-            && matches!(self.holder_in.value().load[0], Atom::Ptr(_, true, _))
+            && is_unique_ptr(&self.holder_in.value().load[0])
     }
 
     /// consumes the next task; must not use heap port b!
