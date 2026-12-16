@@ -271,16 +271,30 @@ impl<T: Clone + Default> Router<T> {
 
 impl<T: Clone + Default> HwModule for Router<T> {
     fn update_local(&mut self) -> Result<(), String> {
-        // Prepare the handshakes for the upcoming edge. In particular, feed
-        // the combinational arbiter inputs BEFORE querying their ready vector.
+        // The head-derived arbiter bundles were refreshed after the last
+        // edge (or start empty). Incoming link assignments cannot change
+        // these non-pipelined FIFO heads. Only ready is live here.
         self.port_to_buffer_in();
         self.arbiter_out_ready();
-        self.refresh_arbiter_inputs();
+        #[cfg(test)]
+        if !crate::hardware::common::comb_cache::enabled() {
+            self.refresh_arbiter_inputs();
+        }
         self.buffer_out_ready_xbar();
         Ok(())
     }
 
     fn tick_children(&mut self) -> Result<(), String> {
+        // A push behind an existing, unconsumed head changes occupancy but
+        // not routing or packet data. Ready is queried live from occupancy.
+        let head_changed = |fifo: &Fifo<Packet<T>, 2, false>| {
+            fifo.out_fire() || (!fifo.out_valid() && fifo.in_fire())
+        };
+        let refresh = head_changed(&self.in_north_buffer)
+            || head_changed(&self.in_south_buffer)
+            || head_changed(&self.in_west_buffer)
+            || head_changed(&self.in_east_buffer)
+            || head_changed(&self.in_local_buffer);
         self.in_north_buffer.tick()?;
         self.in_south_buffer.tick()?;
         self.in_west_buffer.tick()?;
@@ -299,7 +313,33 @@ impl<T: Clone + Default> HwModule for Router<T> {
         //
         // This does NOT advance any child or call a child's update_local().
         // The normal HwModule::tick lifecycle remains unchanged.
-        self.refresh_arbiter_inputs();
+        // Round-robin priority/held selection is still read live from the
+        // arbiters; only their head-derived inputs are cached.
+        if refresh || !crate::hardware::common::comb_cache::enabled() {
+            self.refresh_arbiter_inputs();
+        }
         Ok(())
+    }
+}
+
+#[test]
+fn cached_router_heads_match_recomputed_heads_under_backpressure() {
+    use crate::hardware::common::comb_cache::without_cache;
+    let mut cached = Router::<u32>::new(0, 0);
+    let mut reference = Router::<u32>::new(0, 0);
+    for cycle in 0..40u32 {
+        for r in [&mut cached, &mut reference] {
+            r.input.local.in_valid = cycle < 20 && r.local_out().in_ready;
+            r.input.local.in_bits = Packet { source: (0, 0), dest: (1, 0), load: cycle };
+            r.input.east.out_ready = cycle % 5 == 4 || cycle >= 20;
+        }
+        cached.tick().unwrap();
+        without_cache(|| reference.tick()).unwrap();
+        let a = cached.east_out(); let b = reference.east_out();
+        assert_eq!(a.out_valid, b.out_valid);
+        assert_eq!(a.in_ready, b.in_ready);
+        assert_eq!((a.out_bits.source, a.out_bits.dest, a.out_bits.load),
+            (b.out_bits.source, b.out_bits.dest, b.out_bits.load));
+        assert_eq!(cached.local_out().in_ready, reference.local_out().in_ready);
     }
 }

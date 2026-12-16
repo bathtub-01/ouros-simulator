@@ -5,6 +5,7 @@
 //           +------------+
 
 use super::program::AluOp::*;
+use crate::hardware::common::comb_cache::Memo;
 use super::program::Atom::*;
 use crate::{
     hardware::{
@@ -61,6 +62,7 @@ pub struct AluStat {
 
 #[derive(Default)]
 pub struct Alu {
+    result_memo: Memo<ActiveApp, Result<ActiveApp, String>>,
     pub input: AluInput,
     holder: (bool, ActiveApp),
     stat: AluStat,
@@ -70,6 +72,7 @@ pub struct Alu {
 impl Alu {
     pub fn new() -> Self {
         Alu {
+            result_memo: Default::default(),
             input: AluInput {
                 input_valid: false,
                 input_bits: Default::default(),
@@ -123,12 +126,20 @@ impl Alu {
     }
 
     fn gen_result(&self) -> Result<ActiveApp, String> {
+        let app = &self.input.input_bits;
+        self.result_memo.get_or_compute(
+            |key| key.stack_idx == app.stack_idx && key.load == app.load,
+            || (app.clone(), self.compute_result()),
+        )
+    }
+
+    fn compute_result(&self) -> Result<ActiveApp, String> {
         let get_operand = |i: usize| -> Result<i32, String> {
             self.input
                 .input_bits
                 .load
                 .get(i)
-                .ok_or(format!("{} operand could not be load", i))
+                .ok_or_else(|| format!("{} operand could not be load", i))
                 .and_then(take_int)
         };
 
@@ -139,7 +150,7 @@ impl Alu {
             .input_bits
             .load
             .first()
-            .ok_or("failed to load input bits".to_string())
+            .ok_or_else(|| "failed to load input bits".to_string())
             .and_then(|atom| match atom {
                 Prm(op, inv) => Ok(ActiveApp {
                     stack_idx: self.input.input_bits.stack_idx,
@@ -234,4 +245,22 @@ fn alu_spec() {
     });
     alu.tick();
     println!("{:?}, valid: {}", alu.output_bits(), alu.output_valid());
+}
+
+#[test]
+fn alu_memo_observes_mid_cycle_input_changes() {
+    let mut alu = Alu::new();
+    alu.input.input_bits.load[..3].copy_from_slice(&[Prm(Add, false), Int(1), Int(2)]);
+    assert_eq!(alu.gen_result().unwrap().load[0], Int(3));
+    assert_eq!(alu.gen_result().unwrap().load[0], Int(3));
+    alu.input.input_bits.load[2] = Int(9);
+    alu.input.input_bits.stack_idx = 2;
+    let result = alu.gen_result().unwrap();
+    assert_eq!(result.load[0], Int(10));
+    assert_eq!(result.stack_idx, 2);
+    // Even an error must not be reused after a changed input.
+    alu.input.input_bits.load[2] = Nop;
+    assert!(alu.gen_result().is_err());
+    alu.input.input_bits.load[2] = Int(2);
+    assert_eq!(alu.gen_result().unwrap().load[0], Int(3));
 }

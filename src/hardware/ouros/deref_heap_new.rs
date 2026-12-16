@@ -9,6 +9,7 @@ use super::config::*;
 use super::program::*;
 use crate::hardware::common::memory::DualPortMemStat;
 use crate::hardware::common::{DualPortMem, Register, Stack};
+use crate::hardware::common::comb_cache::{EdgeMemo, Memo};
 use crate::hardware::utils::fire;
 use crate::hw_module::{HwInput, HwModule};
 use std::cmp::max;
@@ -72,14 +73,6 @@ fn find_free_stack(s: &AddrStack, target_addr: usize) -> bool {
     s.elements() == 0 || stack_cell_with(s.top(), |(flag, addr)| *flag && *addr == target_addr)
 }
 
-fn extend_to_app<const N: usize>(atms: &[Atom; N]) -> App {
-    let mut extended: App = std::array::from_fn(|_| Atom::Nop);
-    for (i, a) in atms.iter().enumerate() {
-        extended[i] = *a;
-    }
-    extended
-}
-
 /// cancel all the unique PTRs in an app
 fn dash_app(app: &App) -> App {
     let mut res = *app;
@@ -137,7 +130,7 @@ enum CONSUMEs {
 }
 
 /// branch conditions for the `WHNF` state
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 enum WHNFs {
     MoreDmders,
     NewFrame,
@@ -145,7 +138,7 @@ enum WHNFs {
 }
 
 /// branch conditions for the `IA` state, part 1
-#[derive(PartialEq, Debug)]
+#[derive(PartialEq, Debug, Clone, Copy)]
 enum IAs1 {
     NoExist,
     ExistWHNF,
@@ -155,7 +148,7 @@ enum IAs1 {
 }
 
 /// branch conditions for the `IA` state, part 2
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 enum IAs2 {
     NextStrictArgLocal,
     NextStrictArgNewStk,
@@ -164,6 +157,7 @@ enum IAs2 {
 }
 
 /// branch conditions for the `RESUME` state
+#[derive(Clone, Copy)]
 enum RESUMEs {
     TopInWHNF,
     TopInIA,
@@ -210,6 +204,78 @@ fn vec_to_app(v: Vec<Atom>) -> App {
 ///   `app1` is the deref result,
 ///   `app2` goes to port b
 fn deref(app: &App, arg_id: usize, target: &App, free_addr: usize) -> (App, Option<App>) {
+    deref_with_sharing(app, arg_id, target, free_addr, false)
+}
+
+/// Fuse target dashing and App construction. In the common no-overflow
+/// case write straight into the final App, not a 16-Atom staging array.
+/// The split case retains the original two-App layout.
+fn deref_with_sharing(app: &App, arg_id: usize, target: &App, free_addr: usize,
+                      remote_shared: bool) -> (App, Option<App>) {
+    #[cfg(test)]
+    if !crate::hardware::common::comb_cache::enabled() {
+        return if remote_shared {
+            deref_reference(app, arg_id, &dash_app(target), free_addr)
+        } else {
+            deref_reference(app, arg_id, target, free_addr)
+        };
+    }
+    debug_assert!(is_ptr(&app[arg_id]));
+    let app_len = app_length(app);
+    if matches!(app[0], Atom::Seq) {
+        // SEQ discards the evaluated first argument and its target entirely.
+        return (slice_to_app(&app[2..app_len]), None);
+    }
+    let target_len = app_length(target);
+    let unique = matches!(app[arg_id], Atom::Ptr(_, true, _)) && !remote_shared;
+    let suffix = &app[arg_id + 1..app_len];
+    let n = arg_id + target_len + suffix.len();
+    let mut head = [Atom::Nop; APP_LENGTH];
+    if n <= APP_LENGTH {
+        head[..arg_id].copy_from_slice(&app[..arg_id]);
+        let dest = &mut head[arg_id..arg_id + target_len];
+        if unique {
+            dest.copy_from_slice(&target[..target_len]);
+        } else {
+            for (dst, atom) in dest.iter_mut().zip(&target[..target_len]) {
+                *dst = match *atom {
+                    Atom::Ptr(p, _, false) => Atom::Ptr(p, false, false),
+                    a => a,
+                };
+            }
+        }
+        head[arg_id + target_len..n].copy_from_slice(suffix);
+        (head, None)
+    } else {
+        // At most 15 atoms. Build the frozen prefix and active continuation
+        // directly. Only atoms originating in target have uniqueness erased.
+        let mut tail = [Atom::Nop; APP_LENGTH];
+        tail[0] = Atom::Ptr(free_addr, true, false);
+        head[..arg_id].copy_from_slice(&app[..arg_id]);
+        let mut pos = arg_id;
+        for atom in &target[..target_len] {
+            let value = if !unique {
+                match *atom {
+                    Atom::Ptr(p, _, false) => Atom::Ptr(p, false, false),
+                    a => a,
+                }
+            } else { *atom };
+            if pos < APP_LENGTH { head[pos] = value; }
+            else { tail[1 + pos - APP_LENGTH] = value; }
+            pos += 1;
+        }
+        for &atom in suffix {
+            if pos < APP_LENGTH { head[pos] = atom; }
+            else { tail[1 + pos - APP_LENGTH] = atom; }
+            pos += 1;
+        }
+        (tail, Some(head))
+    }
+}
+
+// The previous implementation is retained only as a test oracle.
+#[cfg(test)]
+fn deref_reference(app: &App, arg_id: usize, target: &App, free_addr: usize) -> (App, Option<App>) {
     debug_assert!(is_ptr(&app[arg_id]));
 
     // Seq(false) never touches target, handle first, skip dash_app entirely.
@@ -351,7 +417,31 @@ impl fmt::Display for Stm {
     }
 }
 
+// These decodes depend on current register/stack/RAM-output state only,
+// except for the live inputs explicitly carried by their keys. Stack/RAM
+// commands issued in update_local do not alter those current values.
+#[derive(Default)]
+struct DHeapDecode {
+    active: bool,
+    whnfs: EdgeMemo<(), WHNFs>,
+    ias1: EdgeMemo<(), IAs1>,
+    ias2: EdgeMemo<(IAs1, bool), IAs2>,
+    resumes: EdgeMemo<(), RESUMEs>,
+    waited_by: EdgeMemo<usize, Option<usize>>,
+    need_split: EdgeMemo<(), bool>,
+}
+
+struct DerefKey {
+    app: App,
+    arg_id: usize,
+    target: App,
+    free_addr: usize,
+    remote_shared: bool,
+}
+
 pub struct DrfHeap {
+    decode: DHeapDecode,
+    deref_memo: Memo<DerefKey, (App, Option<App>)>,
     pub input: DrfHeapInput,
     stm: Register<Stm>,
     holder_in: Register<ActiveApp>,
@@ -380,6 +470,8 @@ pub struct DrfHeap {
 impl DrfHeap {
     pub fn new(heap_size: usize) -> Self {
         Self {
+            decode: Default::default(),
+            deref_memo: Default::default(),
             input: Default::default(),
             stm: Default::default(),
             holder_in: Default::default(),
@@ -404,6 +496,34 @@ impl DrfHeap {
             reg_free_addr: Default::default(),
             stat_detail_lv: Default::default(),
         }
+    }
+
+    /// Open a stable-current-state scope before OurosCore wires inputs.
+    /// The cache is cleared before any child advances its state.
+    pub(crate) fn begin_comb(&mut self) {
+        self.decode.active = true;
+        self.decode.whnfs.clear();
+        self.decode.ias1.clear();
+        self.decode.ias2.clear();
+        self.decode.resumes.clear();
+        self.decode.waited_by.clear();
+        self.decode.need_split.clear();
+    }
+
+    /// Both main and overflow outputs, as well as step_ia, use the same
+    /// dereference. Cache the pair across reads AND clock edges, but include
+    /// actual RAM output, uniqueness bits, split address and remote pin in
+    /// the key. No asynchronous heap inspection is involved.
+    fn cached_deref(&self, app: &App, arg_id: usize, target: &App, free_addr: usize) -> (App, Option<App>) {
+        let remote_shared = self.input.remote_target_shared;
+        self.deref_memo.get_or_compute(
+            |k| k.arg_id == arg_id && k.free_addr == free_addr
+                && k.remote_shared == remote_shared && &k.app == app && &k.target == target,
+            || {
+                let value = deref_with_sharing(app, arg_id, target, free_addr, remote_shared);
+                (DerefKey { app: *app, arg_id, target: *target, free_addr, remote_shared }, value)
+            },
+        )
     }
 
     pub fn role(mut self, is_main: bool) -> Self {
@@ -545,8 +665,6 @@ impl DrfHeap {
     }
 
     pub fn out_main_bits(&self) -> Result<ActiveApp, String> {
-        let target_storage = if self.input.remote_target_shared { dash_app(self.heap_mem.dout_a()) } else { *self.heap_mem.dout_a() };
-        let target = &target_storage;
         if self.holder_out.0 {
             return Ok(self.holder_out.1.clone());
         }
@@ -564,10 +682,10 @@ impl DrfHeap {
                 }
                 match self.get_ias2(&ias1) {
                     IAs2::NoMoreArgsCanEmit => {
-                        let (updated_dmder, _) = deref(
+                        let (updated_dmder, _) = self.cached_deref(
                             &self.holder_in.value().load,
                             *self.arg_id.value(),
-                            target,
+                            self.heap_mem.dout_a(),
                             // self.input.free_addr,
                             self.reg_free_addr.value().1,
                         );
@@ -585,10 +703,10 @@ impl DrfHeap {
     }
 
     pub fn out_sub_bits(&self) -> ActiveApp {
-        let load = extend_to_app(&self.input.port_b_bits.load);
+        let load = &self.input.port_b_bits.load;
         ActiveApp {
             stack_idx: self.find_dmder_stk(),
-            load: dash_app(&load),
+            load: dash_app(load),
         }
     }
 
@@ -610,13 +728,10 @@ impl DrfHeap {
             Stm::Whnf => mk_frozen(self.gen_output_whnf()?.1),
             Stm::Ia if self.get_ias1() == IAs1::ExistWHNF => {
                 let dmder = &self.holder_in.value().load;
-                let target_storage = if self.input.remote_target_shared { dash_app(self.heap_mem.dout_a()) } else { *self.heap_mem.dout_a() };
-                let target = &target_storage;
-                // let (_, obig) = deref(dmder, *self.arg_id.value(), target, self.input.free_addr);
-                let (_, obig) = deref(
+                let (_, obig) = self.cached_deref(
                     dmder,
                     *self.arg_id.value(),
-                    target,
+                    self.heap_mem.dout_a(),
                     self.reg_free_addr.value().1,
                 );
                 mk_frozen(obig)
@@ -732,6 +847,10 @@ impl DrfHeap {
     }
 
     fn get_whnfs(&self) -> WHNFs {
+        self.decode.whnfs.get(self.decode.active, (), || self.compute_get_whnfs())
+    }
+
+    fn compute_get_whnfs(&self) -> WHNFs {
         if self
             .thread_stack
             .iter()
@@ -752,6 +871,10 @@ impl DrfHeap {
     }
 
     fn get_ias1(&self) -> IAs1 {
+        self.decode.ias1.get(self.decode.active, (), || self.compute_get_ias1())
+    }
+
+    fn compute_get_ias1(&self) -> IAs1 {
         let target = self.heap_mem.dout_a();
         let stk = &self.thread_stack[self.holder_in.value().stack_idx as usize];
         if *self.non_exist.value()
@@ -777,6 +900,10 @@ impl DrfHeap {
     }
 
     fn get_ias2(&self, s1: &IAs1) -> IAs2 {
+        self.decode.ias2.get(self.decode.active, (*s1, self.input.reserve_thread_zero), || self.compute_ias2(s1))
+    }
+
+    fn compute_ias2(&self, s1: &IAs1) -> IAs2 {
         let ia = &self.holder_in.value().load;
         let target_in_whnf = !*self.non_exist.value() && is_whnf(self.heap_mem.dout_a());
         // if let None = self.frame_stack[self.holder_in.value().stack_idx as usize].top() {
@@ -826,6 +953,10 @@ impl DrfHeap {
     }
 
     fn get_resumes(&self) -> RESUMEs {
+        self.decode.resumes.get(self.decode.active, (), || self.compute_get_resumes())
+    }
+
+    fn compute_get_resumes(&self) -> RESUMEs {
         let top = self.heap_mem.dout_a();
         if is_whnf(top) {
             RESUMEs::TopInWHNF
@@ -836,6 +967,10 @@ impl DrfHeap {
 
     /// check whether the app on port b is being waited by any thread
     fn waited_by(&self) -> Option<usize> {
+        self.decode.waited_by.get(self.decode.active, self.input.port_b_bits.heap_addr, || self.compute_waited_by())
+    }
+
+    fn compute_waited_by(&self) -> Option<usize> {
         let addr = self.input.port_b_bits.heap_addr;
         let a_thread = self.holder_in.value().stack_idx as usize;
         if *self.stm.value() == Stm::Ia
@@ -979,13 +1114,12 @@ impl DrfHeap {
 
     fn gen_output_whnf(&self) -> Result<(App, Option<App>), String> {
         let dmder = self.heap_mem.dout_a();
-        let target_storage = if self.input.remote_target_shared { dash_app(&self.holder_in.value().load) } else { self.holder_in.value().load };
-        let target = &target_storage;
+        let target = &self.holder_in.value().load;
         // println!("addr: {}", self.heap_mem.input.port_a.addr); // use this for GC debugging
         let (arg_id, _) = select_1st_arg(dmder)?;
         // deref(dmder, arg_id, target, self.input.free_addr)
 
-        Ok(deref(
+        Ok(self.cached_deref(
             dmder,
             usize::try_from(arg_id).map_err(|e| e.to_string())?,
             target,
@@ -1031,6 +1165,10 @@ impl DrfHeap {
     }
 
     pub fn need_split(&self) -> bool {
+        self.decode.need_split.get(self.decode.active, (), || self.compute_need_split())
+    }
+
+    fn compute_need_split(&self) -> bool {
         match self.stm.value() {
             Stm::Idle => false,
             Stm::Whnf => {
@@ -1229,7 +1367,6 @@ impl DrfHeap {
     fn step_ia(&mut self) -> Result<(), String> {
         let dmder = &self.holder_in.value().load;
         let mut updated_dmder = *dmder;
-        let target = if self.input.remote_target_shared { dash_app(self.heap_mem.dout_a()) } else { *self.heap_mem.dout_a() };
         let ias1 = self.get_ias1();
 
         match ias1 {
@@ -1237,9 +1374,7 @@ impl DrfHeap {
                 self.push_target(false);
             }
             IAs1::ExistWHNF => {
-                let (deref_res, _) =
-                // deref(dmder, *self.arg_id.value(), &target, self.input.free_addr);
-                    deref(dmder, *self.arg_id.value(), &target, self.reg_free_addr.value().1);
+                let (deref_res, _) = self.cached_deref(dmder, *self.arg_id.value(), self.heap_mem.dout_a(), self.reg_free_addr.value().1);
                 updated_dmder = deref_res;
                 self.holder_in.input.load = updated_dmder;
             }
@@ -1334,7 +1469,7 @@ impl DrfHeap {
     fn handle_port_b(&mut self) {
         if self.port_b_fire() {
             let addr = self.input.port_b_bits.heap_addr;
-            let app = extend_to_app(&self.input.port_b_bits.load);
+            let app = self.input.port_b_bits.load;
             self.heap_mem.write_b(addr, app);
             if self.input.ni_install_b {
                 self.working_heap.write_b(addr, false);
@@ -1555,6 +1690,7 @@ impl HwModule for DrfHeap {
     }
 
     fn tick_children(&mut self) -> std::result::Result<(), std::string::String> {
+        self.decode.active = false;
         self.stm.tick()?;
         for stk in &mut self.thread_stack {
             stk.tick()?
@@ -1658,4 +1794,104 @@ fn remote_pin_lookup_forwards_simultaneous_write_at_next_edge() {
     assert!(dh.remote_target_shared());
     dh.tick().unwrap();
     assert!(!dh.remote_target_shared());
+}
+
+#[cfg(test)]
+mod comb_cache_tests {
+    use super::*;
+
+    #[test]
+    fn ia_decode_observes_reservation_changes_without_an_edge() {
+        let mut dh = DrfHeap::new(64);
+        dh.stm = Register::init(Stm::Ia);
+        let mut app = App::default();
+        app[..3].copy_from_slice(&[Atom::Prm(AluOp::Add, false),
+            Atom::Ptr(10, false, false), Atom::Ptr(11, false, false)]);
+        dh.holder_in = Register::init(ActiveApp { stack_idx: 1, load: app });
+        dh.arg_id = Register::init(1);
+        dh.non_exist = Register::init(true);
+        dh.frame_stack[1].mem.push([0; MAX_THREADS]);
+        for idx in 1..MAX_THREADS { dh.thread_stack[idx].mem.push((false, idx + 20)); }
+        dh.begin_comb();
+        let s1 = dh.get_ias1();
+        assert_eq!(s1, IAs1::NoExist);
+        assert!(matches!(dh.get_ias2(&s1), IAs2::NextStrictArgNewStk));
+        dh.input.reserve_thread_zero = true;
+        assert!(matches!(dh.get_ias2(&s1), IAs2::NoMoreArgsNoEmit));
+        dh.input.reserve_thread_zero = false;
+        assert!(matches!(dh.get_ias2(&s1), IAs2::NextStrictArgNewStk));
+    }
+
+    #[test]
+    fn waiter_cache_tracks_b_address() {
+        let mut dh = DrfHeap::new(64);
+        dh.thread_stack[1].mem.push((false, 10));
+        dh.thread_stack[2].mem.push((false, 11));
+        dh.begin_comb();
+        dh.input.port_b_bits.heap_addr = 10;
+        assert_eq!(dh.waited_by(), Some(1));
+        dh.input.port_b_bits.heap_addr = 11;
+        assert_eq!(dh.waited_by(), Some(2));
+        dh.input.port_b_bits.heap_addr = 12;
+        assert_eq!(dh.waited_by(), None);
+    }
+
+    #[test]
+    fn deref_memo_tracks_split_address_and_remote_pin() {
+        let mut dh = DrfHeap::new(64);
+        let app = [Atom::Ptr(1, true, false), Atom::Int(1), Atom::Int(2), Atom::Int(3),
+            Atom::Int(4), Atom::Int(5), Atom::Int(6), Atom::Int(7)];
+        let mut target = App::default();
+        target[0] = Atom::Ptr(2, true, false);
+        target[1] = Atom::Int(8);
+        let first = dh.cached_deref(&app, 0, &target, 30);
+        assert_eq!(first.0[0], Atom::Ptr(30, true, false));
+        assert_eq!(first.1.unwrap()[0], Atom::Ptr(2, true, false));
+        let second = dh.cached_deref(&app, 0, &target, 31);
+        assert_eq!(second.0[0], Atom::Ptr(31, true, false));
+        dh.input.remote_target_shared = true;
+        let third = dh.cached_deref(&app, 0, &target, 31);
+        assert_eq!(third.1.unwrap()[0], Atom::Ptr(2, false, false));
+        // This key must survive a new clock scope without becoming stale.
+        dh.begin_comb();
+        assert_eq!(dh.cached_deref(&app, 0, &target, 31), third);
+        target[1] = Atom::Int(9);
+        assert_ne!(dh.cached_deref(&app, 0, &target, 31), third);
+    }
+}
+
+#[test]
+fn direct_deref_matches_original_for_all_lengths_and_sharing() {
+    for app_len in 1..=APP_LENGTH {
+        for target_len in 0..=APP_LENGTH {
+            for arg_id in 0..app_len {
+                for unique in [false, true] {
+                    for remote_shared in [false, true] {
+                        let mut app = [Atom::Nop; APP_LENGTH];
+                        let mut target = [Atom::Nop; APP_LENGTH];
+                        for (i, slot) in app[..app_len].iter_mut().enumerate() {
+                            *slot = Atom::Int(i as i32);
+                        }
+                        app[arg_id] = Atom::Ptr(31, unique, false);
+                        for (i, slot) in target[..target_len].iter_mut().enumerate() {
+                            *slot = match i % 3 {
+                                0 => Atom::Ptr(i + 40, true, false),
+                                1 => Atom::Ptr(i + 40, true, true),
+                                _ => Atom::Int(i as i32),
+                            };
+                        }
+                        let expected = if remote_shared {
+                            deref_reference(&app, arg_id, &dash_app(&target), 99)
+                        } else { deref_reference(&app, arg_id, &target, 99) };
+                        assert_eq!(deref_with_sharing(&app, arg_id, &target, 99, remote_shared), expected);
+                    }
+                }
+            }
+        }
+    }
+    let app = [Atom::Seq, Atom::Ptr(12, false, false), Atom::Int(7),
+               Atom::Ptr(14, true, false), Atom::Nop, Atom::Nop, Atom::Nop, Atom::Nop];
+    let target = [Atom::Int(11); APP_LENGTH];
+    assert_eq!(deref_with_sharing(&app, 1, &target, 99, true),
+               deref_reference(&app, 1, &dash_app(&target), 99));
 }

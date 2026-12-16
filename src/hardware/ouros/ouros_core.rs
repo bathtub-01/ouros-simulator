@@ -4,7 +4,8 @@ use std::cmp::max;
 
 use crate::hardware::common::fifo::FIFOStat;
 use crate::hardware::common::memory::DualPortMemStat;
-use crate::hardware::common::{Fifo, PArbiter, RArbiter, Ring};
+use crate::hardware::common::{Fifo, Ring};
+use crate::hardware::common::comb_cache::enabled as fast_comb;
 use crate::hw_module::{HwInput, HwModule};
 
 use super::addr_box::AddrBox;
@@ -16,6 +17,7 @@ use super::program::*;
 use super::reducer::{Reducer, ReducerStat};
 use super::spark_pool::SparkPool;
 
+#[derive(Clone, Copy)]
 enum DESTs {
     ToDHeap,
     ToALU,
@@ -32,7 +34,7 @@ enum DESTs {
 fn get_dests(app: &App) -> DESTs {
     if is_prm(&app[0]) && is_int(&app[1]) && is_int(&app[2]) {
         DESTs::ToALU
-    } else if !is_whnf(app) && (is_comb(&app[0]) || is_con(&app[0])) {
+    } else if (is_comb(&app[0]) || is_con(&app[0])) && !is_whnf(app) {
         DESTs::ToReducer
     } else {
         // NOTE [Seq, 1, x] also goes to DHeap...
@@ -75,6 +77,7 @@ pub struct OurosCore {
     is_main: bool,
     cycle_ctr: u32,
     peak_workset_size: usize,
+    workset_scratch: WorksetScratch,
     free_from: usize,
     // Registered receipt of the previous edge's NI B handshake.
     ni_b_committed: bool,
@@ -94,11 +97,9 @@ pub struct OurosCore {
     buffers_dheap_a_1: Fifo<ActiveApp, BUFFER_SIZE, false>,
     buffers_dheap_a_2: Fifo<ActiveApp, BUFFER_SIZE, false>,
     buffers_dheap_a_3: Fifo<ActiveApp, BUFFER_SIZE, false>,
-    arbiter_dheap_a: PArbiter<ActiveApp, 4>,
 
     buffers_dheap_b_0: Fifo<FrozenApp, BUFFER_SIZE, false>,
     buffers_dheap_b_1: Fifo<FrozenApp, BUFFER_SIZE, false>,
-    arbiter_dheap_b: PArbiter<FrozenApp, 2>,
 
     rings_dheap_b_0: Ring<usize, BUFFER_SIZE>,
     rings_dheap_b_1: Ring<usize, BUFFER_SIZE>,
@@ -107,12 +108,10 @@ pub struct OurosCore {
     buffers_reducer_1: Fifo<ActiveApp, BUFFER_SIZE, false>,
     buffers_reducer_2: Fifo<ActiveApp, BUFFER_SIZE, false>,
     buffers_reducer_3: Fifo<ActiveApp, BUFFER_SIZE, false>,
-    arbiter_reducer: PArbiter<ActiveApp, 4>,
 
     buffers_alu_0: Fifo<ActiveApp, BUFFER_SIZE, false>,
     buffers_alu_1: Fifo<ActiveApp, BUFFER_SIZE, false>,
     buffers_alu_2: Fifo<ActiveApp, BUFFER_SIZE, false>,
-    arbiter_alu: PArbiter<ActiveApp, 3>,
 }
 
 impl OurosCore {
@@ -129,6 +128,7 @@ impl OurosCore {
             is_main,
             cycle_ctr: 0,
             peak_workset_size: 0,
+            workset_scratch: WorksetScratch::new(heap_size),
             free_from: prog.heap_img.len(),
             ni_b_committed: false,
             input: Default::default(),
@@ -154,11 +154,9 @@ impl OurosCore {
             buffers_dheap_a_1: Fifo::new().record_stat(buffer_usage),
             buffers_dheap_a_2: Fifo::new().record_stat(buffer_usage),
             buffers_dheap_a_3: Fifo::new().record_stat(buffer_usage),
-            arbiter_dheap_a: PArbiter::new(),
 
             buffers_dheap_b_0: Fifo::new().record_stat(buffer_usage),
             buffers_dheap_b_1: Fifo::new().record_stat(buffer_usage),
-            arbiter_dheap_b: PArbiter::new(),
 
             rings_dheap_b_0: Ring::new(),
             rings_dheap_b_1: Ring::new(),
@@ -167,12 +165,10 @@ impl OurosCore {
             buffers_reducer_1: Fifo::new().record_stat(buffer_usage),
             buffers_reducer_2: Fifo::new().record_stat(buffer_usage),
             buffers_reducer_3: Fifo::new().record_stat(buffer_usage),
-            arbiter_reducer: PArbiter::new(),
 
             buffers_alu_0: Fifo::new().record_stat(buffer_usage),
             buffers_alu_1: Fifo::new().record_stat(buffer_usage),
             buffers_alu_2: Fifo::new().record_stat(buffer_usage),
-            arbiter_alu: PArbiter::new(),
         }
     }
 
@@ -277,31 +273,28 @@ impl OurosCore {
     }
 }
 
-fn assign_some<T: Clone>(sink: &mut T, source: Option<&T>) {
-    match source {
-        None => {}
-        Some(v) => {
-            *sink = v.clone();
+/// A priority mux has no clocked state. Select directly from the FIFO heads,
+/// rather than copying every head into a separate simulated arbiter input bank.
+/// Ready is sampled anew at its original wiring point on BOTH passes. Heads
+/// and selected payload cannot change until the FIFO clocks.
+#[inline]
+fn wire_priority<T: Clone + Default, const N: usize, const A: usize, const P: bool>(
+    mut buffers: [&mut Fifo<T, N, P>; A],
+    ready: bool,
+    first_pass: bool,
+    select: &mut Option<usize>,
+    sink: &mut T,
+) -> bool {
+    if first_pass || !fast_comb() {
+        *select = buffers.iter().position(|b| b.out_valid());
+        if let Some(i) = *select {
+            *sink = buffers[i].dout().expect("selected FIFO head").clone();
         }
     }
-}
-
-/// Connect input buffers of the arbiter
-fn buffers_arbiter<T: Clone + Default, const N: usize, const A: usize, const P: bool>(
-    buffers: [&mut Fifo<T, N, P>; A],
-    arbiter: &mut PArbiter<T, A>,
-) {
-    // first handle arbiter's inputs
-    arbiter.input.link(|input| {
-        for (i, b) in buffers.iter().enumerate() {
-            assign_some(&mut input.in_bits[i], b.dout());
-            input.in_valid[i] = b.out_valid();
-        }
-    });
-    let select = arbiter.select();
-    for (i, b) in buffers.into_iter().enumerate() {
-        b.input.out_ready = arbiter.in_ready(i, select);
+    for (i, b) in buffers.iter_mut().enumerate() {
+        b.input.out_ready = ready && *select == Some(i);
     }
+    select.is_some()
 }
 
 impl HwModule for OurosCore {
@@ -312,6 +305,10 @@ impl HwModule for OurosCore {
         assigning inputs matters and might be buggy here.
         Keep this in mind if anything strange occurs in the future..
          */
+        // The state-only decode caches can survive both wiring passes and
+        // child next-state calculation. They expire before child clocks.
+        self.dheap.begin_comb();
+        self.reducer.begin_comb();
         // set default inputs (for conditionally linked ports)
         self.buffers_dheap_a_0.input.default_input();
         self.buffers_dheap_a_1.input.default_input();
@@ -357,11 +354,35 @@ impl HwModule for OurosCore {
         if self.input.ni_alloc && (self.input.ni_write.is_none() || !self.ni_can_write()) {
             return Err("NI allocation without B grant".into());
         }
+        // These signals depend ONLY on current registers, stack tops and
+        // synchronous RAM output registers, plus NI ownership/pin inputs
+        // assigned above. None depends on signals assigned in the two
+        // passes below. Capture once; this is a host local, not a new flop.
+        let dheap_main = self.dheap.out_main_bits()?;
+        let dheap_dest = self.dheap.out_main_valid().then(|| get_dests(&dheap_main.load));
+        let dheap_big = self.dheap.out_big_drg_bits()?;
+        let dheap_split = self.dheap.need_split();
+        let dheap_dealloc = (self.dheap.dealloc_valid(), self.dheap.dealloc_bits());
+        let dheap_free_req = self.dheap.free_addr_req();
+        let dheap_free_feedback = self.dheap.free_addr_feedback();
+        let dheap_heap_read_valid = self.dheap.heap_read_valid();
+        let free_addr_bits = self.abox.consume_addr_bits();
+        let free_addr_valid = self.abox.consume_addr_valid();
+
         // this 'kind of' fixes the ring problem
-        for _ in 0..2 {
+        let mut dheap_a_select = None;
+        let mut dheap_b_select = None;
+        let mut reducer_select = None;
+        let mut alu_select = None;
+        let mut spine_dest = None;
+        let mut alu_to_dheap = false;
+        for pass in 0..2 {
+            let refresh_payload = pass == 0 || !fast_comb();
+            // Do NOT cache the entire wiring pass: ready, free-address,
+            // port A/B, found, etc. may change during a pass.
             // gc control signals
-            self.buffers_dealloc.input.din = self.dheap.dealloc_bits();
-            self.buffers_dealloc.input.in_valid = self.dheap.dealloc_valid();
+            self.buffers_dealloc.input.din = dheap_dealloc.1;
+            self.buffers_dealloc.input.in_valid = dheap_dealloc.0;
             self.buffers_free_addr.input.din = self.gc.addr_out_bits();
             self.buffers_free_addr.input.in_valid = self.gc.addr_out_valid();
             self.buffers_feedback.input.din = self.abox.feedback_bits();
@@ -376,13 +397,11 @@ impl HwModule for OurosCore {
 
             self.abox.input.free_addr_bits = *self.buffers_free_addr.dout().unwrap_or(&0);
             self.abox.input.free_addr_valid = self.buffers_free_addr.out_valid();
-            self.abox.input.addr_consume[CONSUMERS - 1] = self.input.ni_alloc || self.dheap.free_addr_req();
+            self.abox.input.addr_consume[CONSUMERS - 1] = self.input.ni_alloc || dheap_free_req;
             self.abox.input.addr_consume[0..CONSUMERS - 1]
                 .copy_from_slice(&self.reducer.consume_demands());
-            self.abox.input.dheap_feedback_valid = self.dheap.need_split();
-            self.abox.input.dheap_feedback_bits = self.dheap.free_addr_feedback();
-            let free_addr_bits = self.abox.consume_addr_bits();
-            let free_addr_valid = self.abox.consume_addr_valid();
+            self.abox.input.dheap_feedback_valid = dheap_split;
+            self.abox.input.dheap_feedback_bits = dheap_free_feedback;
             self.dheap.input.free_addr = free_addr_bits[CONSUMERS - 1];
             self.dheap.input.free_addr_valid = free_addr_valid[CONSUMERS - 1];
             self.reducer
@@ -398,16 +417,26 @@ impl HwModule for OurosCore {
             self.buffers_free_addr.input.out_ready = self.abox.addr_request();
             self.buffers_feedback.input.out_ready = self.gc.feedback_ready();
 
-            self.gc.input.heap_read_valid = self.dheap.heap_read_valid();
-            self.gc.input.heap_read_bits = *self.dheap.heap_read_bits();
+            self.gc.input.heap_read_valid = dheap_heap_read_valid;
+            if (pass == 0 && dheap_heap_read_valid) || !fast_comb() {
+                self.gc.input.heap_read_bits = *self.dheap.heap_read_bits();
+            }
             self.dheap.input.read_heap_req_valid = self.gc.read_heap_req_valid();
             self.dheap.input.read_heap_req_addr = self.gc.read_heap_req_addr();
 
             self.gc.input.monitor_valid = self.reducer.spine_valid();
-            self.gc.input.monitor_bits = self.reducer.spine_bits();
-            self.gc.input.monitor_big_drf_valid = self.dheap.out_big_drf_valid();
-            self.gc.input.monitor_big_drf_stk = self.dheap.out_main_bits()?.stack_idx as usize;
-            self.gc.input.monitor_big_drf_bits = self.dheap.out_main_bits()?.load[0];
+            // Spine bits depend on current Reducer registers and the free
+            // address bits just assigned, NOT on ready or its next input.
+            // GC and the output FIFO consume spine bits only when valid.
+            // Keep the old unconditional evaluation in the test reference.
+            if refresh_payload && (self.gc.input.monitor_valid || !fast_comb()) {
+                let spine = self.reducer.spine_bits();
+                spine_dest = self.gc.input.monitor_valid.then(|| get_dests(&spine.load));
+                self.gc.input.monitor_bits = spine;
+            }
+            self.gc.input.monitor_big_drf_valid = dheap_split;
+            self.gc.input.monitor_big_drf_stk = dheap_main.stack_idx as usize;
+            self.gc.input.monitor_big_drf_bits = dheap_main.load[0];
             self.gc.input.monitor_unset_valid = self.dheap.port_a_fire();
             self.gc.input.monitor_unset = self.dheap.input.port_a_bits.stack_idx as usize;
 
@@ -416,126 +445,78 @@ impl HwModule for OurosCore {
             self.spark_pool.input.offer_valid = self.dheap.spark_valid();
             self.spark_pool.input.offer_bits = self.dheap.spark_bits();
 
-            // connect arbiters as components' input (arbiter first)
-            self.arbiter_dheap_a.input.out_ready = self.dheap.port_a_ready();
-            self.arbiter_dheap_b.input.out_ready = self.dheap.port_b_ready();
-            self.arbiter_reducer.input.out_ready = self.reducer.in_ready();
-            self.arbiter_alu.input.out_ready = self.alu.input_ready();
+            // Preserve the original ordering: compute all four ready signals
+            // before assigning any of the new consumer input payloads.
+            let a_ready = self.dheap.port_a_ready();
+            let b_ready = self.dheap.port_b_ready();
+            let reducer_ready = self.reducer.in_ready();
+            let alu_ready = self.alu.input_ready();
 
-            // connect buffers to arbiters
-            buffers_arbiter(
-                [
-                    &mut self.buffers_dheap_a_0,
-                    &mut self.buffers_dheap_a_1,
-                    &mut self.buffers_dheap_a_2,
-                    &mut self.buffers_dheap_a_3,
-                ],
-                &mut self.arbiter_dheap_a,
+            self.dheap.input.port_a_valid = wire_priority(
+                [&mut self.buffers_dheap_a_0, &mut self.buffers_dheap_a_1,
+                 &mut self.buffers_dheap_a_2, &mut self.buffers_dheap_a_3],
+                a_ready, pass == 0, &mut dheap_a_select,
+                &mut self.dheap.input.port_a_bits,
             );
-            buffers_arbiter(
+            self.dheap.input.port_b_valid = wire_priority(
                 [&mut self.buffers_dheap_b_0, &mut self.buffers_dheap_b_1],
-                &mut self.arbiter_dheap_b,
+                b_ready, pass == 0, &mut dheap_b_select,
+                &mut self.dheap.input.port_b_bits,
             );
-            buffers_arbiter(
-                [
-                    &mut self.buffers_reducer_0,
-                    &mut self.buffers_reducer_1,
-                    &mut self.buffers_reducer_2,
-                    &mut self.buffers_reducer_3,
-                ],
-                &mut self.arbiter_reducer,
-            );
-            buffers_arbiter(
-                [
-                    &mut self.buffers_alu_0,
-                    &mut self.buffers_alu_1,
-                    &mut self.buffers_alu_2,
-                ],
-                &mut self.arbiter_alu,
-            );
-
-            // connect arbiters as components' input
-            self.dheap.input.link(|input| {
-                input.port_a_valid = self.arbiter_dheap_a.out_valid();
-                match self.arbiter_dheap_a.out_bits(self.arbiter_dheap_a.select()) {
-                    None => {}
-                    Some(v) => {
-                        input.port_a_bits = v.clone();
-                    }
-                }
-                input.port_b_valid = self.arbiter_dheap_b.out_valid();
-                match self.arbiter_dheap_b.out_bits(self.arbiter_dheap_b.select()) {
-                    None => {}
-                    Some(v) => {
-                        input.port_b_bits = v.clone();
-                    }
-                }
-            });
-
-            let ni_b_selected = !self.arbiter_dheap_b.out_valid() && self.input.ni_write.is_some();
-            // Only newly allocated cells need a working-bit reset. A
-            // reserved parent is already non-working; omitting that reset
-            // avoids conflict with A's independent working-bit port B use.
+            let ni_b_selected = dheap_b_select.is_none() && self.input.ni_write.is_some();
             self.dheap.input.ni_install_b = ni_b_selected && self.input.ni_alloc;
             if ni_b_selected {
                 self.dheap.input.port_b_valid = true;
-                self.dheap.input.port_b_bits = self.input.ni_write.as_ref().unwrap().clone();
+                if pass == 0 || !fast_comb() {
+                    self.dheap.input.port_b_bits = self.input.ni_write.as_ref().unwrap().clone();
+                }
             }
+            self.reducer.input.in_valid = wire_priority(
+                [&mut self.buffers_reducer_0, &mut self.buffers_reducer_1,
+                 &mut self.buffers_reducer_2, &mut self.buffers_reducer_3],
+                reducer_ready, pass == 0, &mut reducer_select, &mut self.reducer.input.in_app,
+            );
+            self.alu.input.input_valid = wire_priority(
+                [&mut self.buffers_alu_0, &mut self.buffers_alu_1, &mut self.buffers_alu_2],
+                alu_ready, pass == 0, &mut alu_select, &mut self.alu.input.input_bits,
+            );
 
-            self.reducer.input.link(|input| {
-                input.in_valid = self.arbiter_reducer.out_valid();
-                match self.arbiter_reducer.out_bits(self.arbiter_reducer.select()) {
-                    None => {}
-                    Some(v) => {
-                        input.in_app = v.clone();
-                    }
-                }
-            });
-            self.alu.input.link(|input| {
-                input.input_valid = self.arbiter_alu.out_valid();
-                match self.arbiter_alu.out_bits(self.arbiter_alu.select()) {
-                    None => {}
-                    Some(v) => {
-                        input.input_bits = v.clone();
-                    }
-                }
-            });
-
-            if self.dheap.out_main_valid() {
-                match get_dests(&self.dheap.out_main_bits()?.load) {
+            if let Some(dest) = dheap_dest {
+                match dest {
                     DESTs::ToDHeap => {
                         self.buffers_dheap_a_0.input.in_valid = true;
-                        self.buffers_dheap_a_0.input.din = self.dheap.out_main_bits()?.clone();
+                        if refresh_payload { self.buffers_dheap_a_0.input.din = dheap_main.clone(); }
                         self.dheap.input.out_main_ready = self.buffers_dheap_a_0.in_ready();
                     }
                     DESTs::ToALU => {
                         self.buffers_alu_1.input.in_valid = true;
-                        self.buffers_alu_1.input.din = self.dheap.out_main_bits()?.clone();
+                        if refresh_payload { self.buffers_alu_1.input.din = dheap_main.clone(); }
                         self.dheap.input.out_main_ready = self.buffers_alu_1.in_ready();
                     }
                     DESTs::ToReducer => {
                         self.buffers_reducer_1.input.in_valid = true;
-                        self.buffers_reducer_1.input.din = self.dheap.out_main_bits()?.clone();
+                        if refresh_payload { self.buffers_reducer_1.input.din = dheap_main.clone(); }
                         self.dheap.input.out_main_ready = self.buffers_reducer_1.in_ready();
                     }
                 }
             }
 
             if self.dheap.out_sub_valid() {
-                match get_dests(&self.dheap.out_sub_bits().load) {
+                let sub_out = self.dheap.out_sub_bits();
+                match get_dests(&sub_out.load) {
                     DESTs::ToDHeap => {
                         self.buffers_dheap_a_3.input.in_valid = true;
-                        self.buffers_dheap_a_3.input.din = self.dheap.out_sub_bits().clone();
+                        self.buffers_dheap_a_3.input.din = sub_out;
                         self.dheap.input.out_sub_ready = self.buffers_dheap_a_3.in_ready();
                     }
                     DESTs::ToALU => {
                         self.buffers_alu_2.input.in_valid = true;
-                        self.buffers_alu_2.input.din = self.dheap.out_sub_bits().clone();
+                        self.buffers_alu_2.input.din = sub_out;
                         self.dheap.input.out_sub_ready = self.buffers_alu_2.in_ready();
                     }
                     DESTs::ToReducer => {
                         self.buffers_reducer_3.input.in_valid = true;
-                        self.buffers_reducer_3.input.din = self.dheap.out_sub_bits().clone();
+                        self.buffers_reducer_3.input.din = sub_out;
                         self.dheap.input.out_sub_ready = self.buffers_reducer_3.in_ready();
                     }
                 }
@@ -543,40 +524,51 @@ impl HwModule for OurosCore {
 
             self.reducer.input.app_ready = self.buffers_dheap_b_0.in_ready();
             self.buffers_dheap_b_0.input.in_valid = self.reducer.app_valid();
-            self.buffers_dheap_b_0.input.din = self.reducer.app_bits().clone();
+            if refresh_payload && (self.buffers_dheap_b_0.input.in_valid || !fast_comb()) {
+                self.buffers_dheap_b_0.input.din = self.reducer.app_bits();
+            }
 
-            self.buffers_dheap_b_1.input.in_valid = self.dheap.out_big_drf_valid();
-            self.buffers_dheap_b_1.input.din = self.dheap.out_big_drg_bits()?;
-
-            let out_spine = &self.reducer.spine_bits();
-            if self.reducer.spine_valid() {
-                match get_dests(&out_spine.load) {
+            self.buffers_dheap_b_1.input.in_valid = dheap_split;
+            if refresh_payload && (dheap_split || !fast_comb()) {
+                self.buffers_dheap_b_1.input.din = dheap_big.clone();
+            }
+            if let Some(dest) = spine_dest {
+                match dest {
                     DESTs::ToDHeap => {
                         self.buffers_dheap_a_1.input.in_valid = true;
-                        self.buffers_dheap_a_1.input.din = out_spine.clone();
+                        if refresh_payload { self.buffers_dheap_a_1.input.din = self.gc.input.monitor_bits.clone(); }
                         self.reducer.input.spine_ready = self.buffers_dheap_a_1.in_ready();
                     }
                     DESTs::ToALU => {
                         self.buffers_alu_0.input.in_valid = true;
-                        self.buffers_alu_0.input.din = out_spine.clone();
+                        if refresh_payload { self.buffers_alu_0.input.din = self.gc.input.monitor_bits.clone(); }
                         self.reducer.input.spine_ready = self.buffers_alu_0.in_ready();
                     }
                     DESTs::ToReducer => {
                         self.buffers_reducer_0.input.in_valid = true;
-                        self.buffers_reducer_0.input.din = out_spine.clone();
+                        if refresh_payload { self.buffers_reducer_0.input.din = self.gc.input.monitor_bits.clone(); }
                         self.reducer.input.spine_ready = self.buffers_reducer_0.in_ready();
                     }
                 }
             }
 
             if self.alu.output_valid() {
-                if !is_whnf(&self.alu.output_bits()?.load) {
+                // ALU data is independent of ready. The selected FIFO head
+                // and optional pipeline register do not change between passes.
+                if refresh_payload {
+                    let alu_out = self.alu.output_bits()?;
+                    alu_to_dheap = is_whnf(&alu_out.load);
+                    if alu_to_dheap {
+                        self.buffers_dheap_a_2.input.din = alu_out;
+                    } else {
+                        self.buffers_reducer_2.input.din = alu_out;
+                    }
+                }
+                if !alu_to_dheap {
                     self.buffers_reducer_2.input.in_valid = true;
-                    self.buffers_reducer_2.input.din = self.alu.output_bits()?;
                     self.alu.input.output_ready = self.buffers_reducer_2.in_ready();
                 } else {
                     self.buffers_dheap_a_2.input.in_valid = true;
-                    self.buffers_dheap_a_2.input.din = self.alu.output_bits()?;
                     self.alu.input.output_ready = self.buffers_dheap_a_2.in_ready();
                 }
             }
@@ -595,12 +587,45 @@ impl HwModule for OurosCore {
             self.dheap.input.found = self.reducer.found()
                 || self.rings_dheap_b_0.found()
                 || self.rings_dheap_b_1.found();
+
+            // Under tests, check the dependency contract for hoisted values
+            // at every wiring pass, using uncached evaluation of the decode.
+            #[cfg(test)]
+            crate::hardware::common::comb_cache::without_cache(|| {
+                let main = self.dheap.out_main_bits().unwrap();
+                assert_eq!((main.stack_idx, main.load), (dheap_main.stack_idx, dheap_main.load));
+                assert_eq!(self.dheap.out_main_valid(), dheap_dest.is_some());
+                let big = self.dheap.out_big_drg_bits().unwrap();
+                assert_eq!((big.heap_addr, big.load), (dheap_big.heap_addr, dheap_big.load));
+                assert_eq!(self.dheap.need_split(), dheap_split);
+                assert_eq!(self.dheap.dealloc_valid(), dheap_dealloc.0);
+                assert_eq!(self.dheap.free_addr_req(), dheap_free_req);
+                assert_eq!(self.abox.consume_addr_bits(), free_addr_bits);
+                assert_eq!(self.abox.consume_addr_valid(), free_addr_valid);
+                if self.gc.input.monitor_valid {
+                    let spine = self.reducer.spine_bits();
+                    let wired = &self.gc.input.monitor_bits;
+                    assert_eq!((spine.stack_idx, spine.load), (wired.stack_idx, wired.load));
+                }
+                if self.reducer.app_valid() {
+                    let app = self.reducer.app_bits();
+                    let wired = &self.buffers_dheap_b_0.input.din;
+                    assert_eq!((app.heap_addr, app.load), (wired.heap_addr, wired.load));
+                }
+                if self.alu.output_valid() {
+                    let app = self.alu.output_bits().unwrap();
+                    let wired = if alu_to_dheap { &self.buffers_dheap_a_2.input.din }
+                                else { &self.buffers_reducer_2.input.din };
+                    assert_eq!(alu_to_dheap, is_whnf(&app.load));
+                    assert_eq!((app.stack_idx, app.load), (wired.stack_idx, wired.load));
+                }
+            });
         }
 
         // Validate the actual edge, not a previous-cycle ready signal. The
         // pending NI register is retired only for an accepted B operation.
         self.ni_b_committed = self.input.ni_write.is_some()
-            && !self.arbiter_dheap_b.out_valid() && self.dheap.port_b_fire();
+            && dheap_b_select.is_none() && self.dheap.port_b_fire();
         if self.input.ni_alloc && !self.ni_b_committed {
             return Err("NI allocation B write did not fire".into());
         }
@@ -614,21 +639,16 @@ impl HwModule for OurosCore {
 
         self.cycle_ctr += 1;
         if self.cycle_ctr == 500 {
-            let work_set = traverse(
+            let count = self.workset_scratch.count(
                 &self.dheap.heap_mem.ram,
-                self.heap_size,
                 self.free_from,
-                self.gc.reg_monitors.value(),
+                self.gc.monitors(),
             );
-            self.peak_workset_size = max(work_set.len(), self.peak_workset_size);
+            #[cfg(test)]
+            assert_eq!(count, traverse(&self.dheap.heap_mem.ram, self.heap_size,
+                self.free_from, self.gc.monitors()).len());
+            self.peak_workset_size = max(count, self.peak_workset_size);
             self.cycle_ctr = 0;
-            // if work_set.len() > 100 && work_set.len() < 200 {
-            //     println!("======== live set ========");
-            //     work_set.sort();
-            //     for addr in work_set {
-            //         println!("{}: {:?}", addr, self.dheap.heap_mem.ram[addr]);
-            //     }
-            // }
         }
         Ok(())
     }
@@ -650,11 +670,9 @@ impl HwModule for OurosCore {
         self.buffers_dheap_a_1.tick()?;
         self.buffers_dheap_a_2.tick()?;
         self.buffers_dheap_a_3.tick()?;
-        self.arbiter_dheap_a.tick()?;
 
         self.buffers_dheap_b_0.tick()?;
         self.buffers_dheap_b_1.tick()?;
-        self.arbiter_dheap_b.tick()?;
 
         self.rings_dheap_b_0.tick()?;
         self.rings_dheap_b_1.tick()?;
@@ -663,17 +681,63 @@ impl HwModule for OurosCore {
         self.buffers_reducer_1.tick()?;
         self.buffers_reducer_2.tick()?;
         self.buffers_reducer_3.tick()?;
-        self.arbiter_reducer.tick()?;
 
         self.buffers_alu_0.tick()?;
         self.buffers_alu_1.tick()?;
-        self.buffers_alu_2.tick()?;
-        self.arbiter_alu.tick()
+        self.buffers_alu_2.tick()
+    }
+}
+
+/// Host-only scratch space for the existing 500-cycle working-set sample.
+/// Reset the visited bitmap and reuse the DFS stack; no address result list
+/// is needed because the sole consumer uses its length.
+struct WorksetScratch {
+    visited: Vec<bool>,
+    stack: Vec<usize>,
+}
+impl WorksetScratch {
+    fn new(size: usize) -> Self {
+        Self { visited: vec![false; size], stack: Vec::new() }
+    }
+    fn count(&mut self, ram: &[App], free_from: usize,
+             monitors: &[(bool, App); MAX_THREADS]) -> usize {
+        self.visited.fill(false);
+        self.stack.clear();
+        let mut count = 0;
+        for i in 0..free_from {
+            self.visited[i] = true;
+            self.stack.push(i);
+        }
+        for (valid, app) in monitors {
+            if *valid {
+                for atom in app {
+                    if let Atom::Ptr(p, _, _) = *atom {
+                        if !self.visited[p] {
+                            self.visited[p] = true;
+                            self.stack.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(addr) = self.stack.pop() {
+            count += 1;
+            for atom in &ram[addr] {
+                if let Atom::Ptr(p, _, _) = *atom {
+                    if !self.visited[p] {
+                        self.visited[p] = true;
+                        self.stack.push(p);
+                    }
+                }
+            }
+        }
+        count
     }
 }
 
 ///////////////////// helper function for heap graph traversal /////////////////////
-/// traverse the heap and return all reachable addrs from the roots
+/// Original working-set implementation, retained as a test oracle.
+#[cfg(test)]
 fn traverse(
     ram: &Vec<App>,
     size: usize,
@@ -861,4 +925,161 @@ fn ni_parent_b_write_waits_for_local_frozen_write() {
     core.input.ni_write = None;
     core.tick().unwrap();
     assert!(!core.ni_b_committed());
+}
+
+#[cfg(test)]
+mod combinational_equivalence_tests {
+    use super::*;
+    use crate::hardware::common::comb_cache::without_cache;
+    use crate::hardware::ouros::benchmarks::FIB;
+
+    fn compare_cycle(a: &OurosCore, b: &OurosCore, cycle: usize) {
+        macro_rules! check {
+            ($($field:ident).+) => { assert_eq!(a.$($field).+, b.$($field).+, "{} at cycle {}", stringify!($($field).+), cycle); }
+        }
+        macro_rules! active_fifo {
+            ($fifo:ident) => {
+                assert_eq!(a.$fifo.queue.len(), b.$fifo.queue.len(), "{} at cycle {}", stringify!($fifo), cycle);
+                for (left, right) in a.$fifo.queue.iter().zip(&b.$fifo.queue) {
+                    assert_eq!((left.stack_idx, left.load), (right.stack_idx, right.load), "{} at cycle {}", stringify!($fifo), cycle);
+                }
+            }
+        }
+        macro_rules! frozen_fifo {
+            ($fifo:ident) => {
+                assert_eq!(a.$fifo.queue.len(), b.$fifo.queue.len());
+                for (left, right) in a.$fifo.queue.iter().zip(&b.$fifo.queue) {
+                    assert_eq!((left.heap_addr, left.load), (right.heap_addr, right.load));
+                }
+            }
+        }
+        check!(dheap.input.port_a_valid);
+        check!(dheap.input.port_a_bits.stack_idx);
+        check!(dheap.input.port_a_bits.load);
+        check!(dheap.input.port_b_valid);
+        check!(dheap.input.port_b_bits.heap_addr);
+        check!(dheap.input.port_b_bits.load);
+        check!(dheap.input.out_main_ready);
+        check!(dheap.input.out_sub_ready);
+        check!(dheap.input.found);
+        check!(dheap.input.free_addr_valid);
+        check!(dheap.input.free_addr);
+        check!(dheap.input.read_heap_req_valid);
+        check!(dheap.input.read_heap_req_addr);
+        check!(reducer.input.free_addrs);
+        check!(reducer.input.free_addrs_valid);
+        check!(reducer.input.app_ready);
+        check!(reducer.input.spine_ready);
+        check!(alu.input.output_ready);
+        check!(gc.input.deallocate_bits);
+        check!(gc.input.deallocate_valid);
+        check!(gc.input.addr_out_ready);
+        check!(gc.input.feedback_bits);
+        check!(gc.input.feedback_valid);
+        check!(gc.input.monitor_valid);
+        if a.gc.input.monitor_valid {
+            check!(gc.input.monitor_bits.load);
+            check!(gc.input.monitor_bits.stack_idx);
+        }
+        assert_eq!(a.gc.monitors(), b.gc.monitors());
+        check!(gc.input.monitor_big_drf_valid);
+        check!(gc.input.monitor_big_drf_bits);
+        check!(gc.input.monitor_big_drf_stk);
+        check!(abox.input.addr_consume);
+        check!(buffers_dealloc.queue);
+        check!(buffers_free_addr.queue);
+        check!(buffers_feedback.queue);
+        check!(rings_dheap_b_0.reg_bank);
+        check!(rings_dheap_b_1.reg_bank);
+        active_fifo!(buffers_dheap_a_0);
+        active_fifo!(buffers_dheap_a_1);
+        active_fifo!(buffers_dheap_a_2);
+        active_fifo!(buffers_dheap_a_3);
+        active_fifo!(buffers_reducer_0);
+        active_fifo!(buffers_reducer_1);
+        active_fifo!(buffers_reducer_2);
+        active_fifo!(buffers_reducer_3);
+        active_fifo!(buffers_alu_0);
+        active_fifo!(buffers_alu_1);
+        active_fifo!(buffers_alu_2);
+        frozen_fifo!(buffers_dheap_b_0);
+        frozen_fifo!(buffers_dheap_b_1);
+        assert_eq!(a.dheap.heap_mem.dout_a(), b.dheap.heap_mem.dout_a());
+        assert_eq!(a.dheap.heap_mem.dout_b(), b.dheap.heap_mem.dout_b());
+        assert_eq!(a.done(), b.done(), "completion at cycle {cycle}");
+        assert_eq!(a.get_stat().gc_stat.allocations, b.get_stat().gc_stat.allocations);
+        assert_eq!(a.get_stat().gc_stat.gc_rounds, b.get_stat().gc_stat.gc_rounds);
+        assert_eq!(a.get_stat().reducer_stat.reductions, b.get_stat().reducer_stat.reductions);
+        assert_eq!(a.get_stat().alu_stat.reductions, b.get_stat().alu_stat.reductions);
+        if cycle % 64 == 0 || a.done() {
+            assert_eq!(a.dheap.heap_mem.ram, b.dheap.heap_mem.ram, "heap at cycle {cycle}");
+        }
+    }
+
+    fn run_fib(heap_size: usize, gc_at: f32) {
+        let mut prog = Program { heap_img: FIB.heap_img.clone(), comb_img: FIB.comb_img.clone() };
+        prog.heap_img[0][1] = Atom::Int(10);
+        let mut cached = OurosCore::new(&prog, DLV_GC1, heap_size, gc_at);
+        let mut reference = OurosCore::new(&prog, DLV_GC1, heap_size, gc_at);
+        for cycle in 0..100_000 {
+            cached.input.start = cycle == 1;
+            reference.input.start = cycle == 1;
+            cached.tick().unwrap();
+            without_cache(|| reference.tick()).unwrap();
+            compare_cycle(&cached, &reference, cycle);
+            if cached.done() {
+                assert_eq!(cached.dheap.input.port_a_bits.load[0], Atom::Int(89));
+                let a = cached.get_stat(); let b = reference.get_stat();
+                assert_eq!(a.gc_stat.free_len, b.gc_stat.free_len);
+                assert_eq!(a.gc_stat.work_len, b.gc_stat.work_len);
+                assert_eq!(a.dheap_stat.work_threads, b.dheap_stat.work_threads);
+                assert_eq!(a.peak_workset_size, b.peak_workset_size);
+                return;
+            }
+        }
+        panic!("fib did not terminate");
+    }
+
+    #[test]
+    fn cached_and_uncached_fib_match_each_cycle() { run_fib(1024, 0.0); }
+
+    #[test]
+    fn cached_and_uncached_fib_with_gc_match_each_cycle() { run_fib(256, 0.5); }
+}
+
+#[test]
+fn direct_priority_mux_rewires_ready_without_recopying_payload() {
+    let mut a = Fifo::<u32, 4, false>::new();
+    let mut b = Fifo::<u32, 4, false>::new();
+    a.queue.push_back(11);
+    b.queue.push_back(22);
+    let mut select = None;
+    let mut sink = 0;
+    assert!(wire_priority([&mut a, &mut b], false, true, &mut select, &mut sink));
+    assert_eq!(sink, 11);
+    assert!(!a.input.out_ready && !b.input.out_ready);
+    assert!(wire_priority([&mut a, &mut b], true, false, &mut select, &mut sink));
+    assert_eq!(sink, 11);
+    assert!(a.input.out_ready && !b.input.out_ready);
+    a.tick().unwrap();
+    b.tick().unwrap();
+    assert!(wire_priority([&mut a, &mut b], true, true, &mut select, &mut sink));
+    assert_eq!(sink, 22);
+    assert!(!a.input.out_ready && b.input.out_ready);
+}
+
+#[test]
+fn workset_scratch_reuses_storage_without_retaining_visited_marks() {
+    let mut heap = vec![App::default(); 8];
+    let mut roots = [(false, App::default()); MAX_THREADS];
+    heap[0][0] = Atom::Ptr(2, false, false);
+    heap[2][0] = Atom::Ptr(0, false, false);
+    roots[0] = (true, [Atom::Ptr(4, false, false); APP_LENGTH]);
+    let mut scratch = WorksetScratch::new(heap.len());
+    assert_eq!(scratch.count(&heap, 1, &roots), traverse(&heap, 8, 1, &roots).len());
+    assert_eq!(scratch.count(&heap, 1, &roots), 3);
+    heap[0][0] = Atom::Int(7);
+    roots[0].0 = false;
+    assert_eq!(scratch.count(&heap, 1, &roots), traverse(&heap, 8, 1, &roots).len());
+    assert_eq!(scratch.count(&heap, 1, &roots), 1);
 }

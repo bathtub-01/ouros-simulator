@@ -11,6 +11,7 @@ use std::cmp::max;
 use super::alu::compute;
 use super::program::*;
 use crate::hardware::common::{Register, SinglePortMem};
+use crate::hardware::common::comb_cache::{EdgeMemo, Memo};
 use crate::hardware::ouros::config::*;
 use crate::hardware::ouros::program::{ActiveApp, App, Atom, FrozenApp};
 use crate::hardware::utils::fire;
@@ -60,7 +61,27 @@ pub struct ReducerStat {
     pub nested_no_ptr: u32,
 }
 
+#[derive(Default)]
+struct ReducerDecode {
+    active: bool,
+    big_spine: EdgeMemo<(), bool>,
+    consumed: EdgeMemo<bool, usize>,
+    more_comb: EdgeMemo<(), bool>,
+    more_spine: EdgeMemo<(), bool>,
+    spine: Memo<[usize; CONSUMERS_REDUCER], ActiveApp>,
+    app: Memo<[usize; CONSUMERS_REDUCER], FrozenApp>,
+}
+
+struct InstKey {
+    template: App,
+    args: App,
+    addresses: [usize; CONSUMERS_REDUCER],
+    offset: usize,
+}
+
 pub struct Reducer {
+    decode: ReducerDecode,
+    inst_memo: Memo<InstKey, App>,
     pub input: ReducerInput,
     comb_table: SinglePortMem<App>,
     reg_in: Register<ActiveApp>,
@@ -79,6 +100,8 @@ pub struct Reducer {
 impl Reducer {
     pub fn new(size: usize) -> Self {
         Self {
+            decode: Default::default(),
+            inst_memo: Default::default(),
             input: Default::default(),
             comb_table: SinglePortMem::new(size),
             stat: Default::default(),
@@ -93,6 +116,16 @@ impl Reducer {
             reg_big_spine_pending: Default::default(),
             reg_big_spine_used: Default::default(),
         }
+    }
+
+    pub(crate) fn begin_comb(&mut self) {
+        self.decode.active = true;
+        self.decode.big_spine.clear();
+        self.decode.consumed.clear();
+        self.decode.more_comb.clear();
+        self.decode.more_spine.clear();
+        self.decode.spine.clear();
+        self.decode.app.clear();
     }
 
     pub fn program(mut self, prog: &Vec<Vec<Atom>>) -> Self {
@@ -120,6 +153,15 @@ impl Reducer {
     }
 
     pub fn spine_bits(&self) -> ActiveApp {
+        if self.decode.active {
+            self.decode.spine.get_or_compute(
+                |key| key == &self.input.free_addrs,
+                || (self.input.free_addrs, self.compute_spine_bits()),
+            )
+        } else { self.compute_spine_bits() }
+    }
+
+    fn compute_spine_bits(&self) -> ActiveApp {
         if self.big_spine_now() {
             ActiveApp {
                 stack_idx: self.reg_in.value().stack_idx,
@@ -176,6 +218,22 @@ impl Reducer {
     }
 
     pub fn app_bits(&self) -> FrozenApp {
+        let result = if self.decode.active {
+            self.decode.app.get_or_compute(
+                |key| key == &self.input.free_addrs,
+                || (self.input.free_addrs, self.compute_app_bits()),
+            )
+        } else { self.compute_app_bits() };
+        // Keep the existing diagnostic at the observation point, not in the
+        // cached calculation (cache hits must not suppress diagnostics).
+        if result.heap_addr == 0 && !self.big_spine_now() && !*self.reg_big_spine_pending.value()
+            && matches!(self.reg_stm.value(), Stm::App | Stm::Special) {
+            println!("reducer emit nested app with addr 0!");
+        }
+        result
+    }
+
+    fn compute_app_bits(&self) -> FrozenApp {
         if self.big_spine_now() || *self.reg_big_spine_pending.value() {
             match self.reg_stm.value() {
                 Stm::Spine => FrozenApp {
@@ -214,12 +272,6 @@ impl Reducer {
                         }
                         Stm::Special => self.input.free_addrs[0],
                     };
-                    if r == 0
-                        && (*self.reg_stm.value() == Stm::App
-                            || *self.reg_stm.value() == Stm::Special)
-                    {
-                        println!("reducer emit nested app with addr 0!");
-                    }
                     r
                 },
                 load: {
@@ -240,12 +292,12 @@ impl Reducer {
         let state_correct = match *self.reg_stm.value() {
             Stm::Idle => !self.reg_big_spine_pending.value(),
             Stm::Spine => {
-                !self.more_app(self.comb_table.dout())
+                !self.more_comb_app()
                     && !(self.big_spine_now() && !self.input.app_ready)
             }
             Stm::App => {
                 fire(self.input.app_ready, self.app_valid())
-                    && !self.more_app(self.reg_spine.value())
+                    && !self.more_spine_app()
             }
             Stm::Special => fire(self.input.app_ready, self.app_valid()), // Y case
         };
@@ -254,6 +306,10 @@ impl Reducer {
     }
 
     fn big_spine_now(&self) -> bool {
+        self.decode.big_spine.get(self.decode.active, (), || self.compute_big_spine())
+    }
+
+    fn compute_big_spine(&self) -> bool {
         let template = self.comb_table.dout();
         *self.reg_stm.value() == Stm::Spine
             && app_length(template) + app_length(&self.reg_in.value().load)
@@ -266,10 +322,10 @@ impl Reducer {
     fn stalled(&self) -> bool {
         let state_correct = match *self.reg_stm.value() {
             Stm::Idle => true,
-            Stm::Spine => !self.more_app(self.comb_table.dout()),
+            Stm::Spine => !self.more_comb_app(),
             Stm::App => {
                 fire(self.input.app_ready, self.app_valid())
-                    && !self.more_app(self.reg_spine.value())
+                    && !self.more_spine_app()
             }
             Stm::Special => fire(self.input.app_ready, self.app_valid()),
         };
@@ -279,6 +335,10 @@ impl Reducer {
 
     /// The number of heap cells that will be consumed in this cycle
     pub fn addr_consumed(&self) -> usize {
+        self.decode.consumed.get(self.decode.active, self.input.app_ready, || self.compute_addr_consumed())
+    }
+
+    fn compute_addr_consumed(&self) -> usize {
         if *self.reg_stm.value() == Stm::Spine {
             self.comb_table
                 .dout()
@@ -295,7 +355,8 @@ impl Reducer {
 
     /// A bit vector indicating whether free addr is demanded at each slot
     pub fn consume_demands(&self) -> [bool; CONSUMERS_REDUCER] {
-        std::array::from_fn(|i| i < self.addr_consumed())
+        let consumed = self.addr_consumed();
+        std::array::from_fn(|i| i < consumed)
     }
 
     /// whether an app is not emitted yet
@@ -367,6 +428,14 @@ impl Reducer {
         }
     }
 
+    fn more_comb_app(&self) -> bool {
+        self.decode.more_comb.get(self.decode.active, (), || self.more_app(self.comb_table.dout()))
+    }
+
+    fn more_spine_app(&self) -> bool {
+        self.decode.more_spine.get(self.decode.active, (), || self.more_app(self.reg_spine.value()))
+    }
+
     fn more_app(&self, app: &App) -> bool {
         let idx = *self.reg_idx.value() + 1;
         app.iter().skip(idx).any(|a| self.is_nested(a))
@@ -386,53 +455,35 @@ impl Reducer {
     // instantiate an app from template
 
     fn inst(&self, app: &App) -> App {
-        let mut res: App = *app;
-        let free_addrs = match *self.reg_stm.value() {
-            Stm::Spine => &self.input.free_addrs,
-            _ => &array::from_fn(|i| *self.addr_regs[i].value()),
+        let addresses = match *self.reg_stm.value() {
+            Stm::Spine => self.input.free_addrs,
+            _ => array::from_fn(|i| *self.addr_regs[i].value()),
         };
-        // let mut hole = 0;
-        for a in &mut res {
-            match a {
-                Atom::Ptr(p, _, new) => {
-                    if *new {
-                        *a = Atom::Ptr(
-                            free_addrs[*p
-                                + if self.big_spine_now() || *self.reg_big_spine_used.value() {
-                                    1
-                                } else {
-                                    0
-                                }],
-                            true,
-                            false,
-                        );
-                    }
-                }
-                // Atom::Spe(op, rev, l, r, p) => {
-                //     if self.is_instant(l) && self.is_instant(r) {
-                //         // speculation success
-                //         let op1 = self.get_instant(l);
-                //         let op2 = self.get_instant(r);
-                //         hole += 1;
-                //         *a = compute(op, *rev, op1, op2);
-                //     } else {
-                //         // speculation fails
-                //         *a = Atom::Ptr(self.input.free_addrs[*p - hole], true, false);
-                //     }
-                // }
-                Atom::Arg(arg, unq) => {
-                    *a = {
-                        let mut r = self.reg_in.value().load[*arg + 1];
-                        if let Atom::Ptr(p, unq_, false) = r {
-                            r = Atom::Ptr(p, *unq && unq_, false);
+        let offset = if self.big_spine_now() || *self.reg_big_spine_used.value() { 1 } else { 0 };
+        let args = &self.reg_in.value().load;
+        self.inst_memo.get_or_compute(
+            |key| key.offset == offset && key.addresses == addresses
+                && &key.template == app && &key.args == args,
+            || {
+                let mut res = *app;
+                for atom in &mut res {
+                    match *atom {
+                        Atom::Ptr(p, _, true) => {
+                            *atom = Atom::Ptr(addresses[p + offset], true, false);
                         }
-                        r
+                        Atom::Arg(arg, unq) => {
+                            let mut value = args[arg + 1];
+                            if let Atom::Ptr(p, unique, false) = value {
+                                value = Atom::Ptr(p, unq && unique, false);
+                            }
+                            *atom = value;
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
-            }
-        }
-        res
+                (InstKey { template: *app, args: *args, addresses, offset }, res)
+            },
+        )
     }
 
     fn step_next(&mut self) -> Result<(), String> {
@@ -492,7 +543,7 @@ impl HwModule for Reducer {
                     self.reg_big_spine_used.connect(&true);
                 }
 
-                if self.more_app(template) {
+                if self.more_comb_app() {
                     let founded = self.find_app(template);
                     self.reg_stm.connect(&Stm::App);
                     self.reg_idx.connect(&founded);
@@ -510,7 +561,7 @@ impl HwModule for Reducer {
                 if !*self.reg_big_spine_pending.value()
                     && fire(self.input.app_ready, self.app_valid())
                 {
-                    if self.more_app(template) {
+                    if self.more_spine_app() {
                         let founded = self.find_app(template);
                         self.reg_idx.connect(&founded);
                         self.comb_table.read(
@@ -609,6 +660,7 @@ impl HwModule for Reducer {
     }
 
     fn tick_children(&mut self) -> std::result::Result<(), std::string::String> {
+        self.decode.active = false;
         self.comb_table.tick()?;
         self.reg_in.tick()?;
         for reg in self.addr_regs.iter_mut() {
@@ -621,5 +673,40 @@ impl HwModule for Reducer {
         self.reg_app_mask.tick()?;
         self.reg_big_spine_pending.tick()?;
         self.reg_big_spine_used.tick()
+    }
+}
+
+#[cfg(test)]
+mod comb_cache_tests {
+    use super::*;
+
+    #[test]
+    fn reducer_spine_and_app_track_live_addresses() {
+        let mut r = Reducer::new(8);
+        let mut template = App::default();
+        template[0] = Atom::Ptr(0, true, true);
+        r.comb_table.image(&vec![template]);
+        r.comb_table.read(0);
+        r.comb_table.tick().unwrap();
+        r.reg_stm = Register::init(Stm::Spine);
+        r.reg_arity = Register::init(1);
+        let mut load = App::default();
+        load[..2].copy_from_slice(&[Atom::Com(1, 0), Atom::Int(42)]);
+        r.reg_in = Register::init(ActiveApp { stack_idx: 2, load });
+        r.begin_comb();
+        r.input.free_addrs[0] = 12;
+        assert_eq!(r.spine_bits().load[0], Atom::Ptr(12, true, false));
+        assert_eq!(r.app_bits().load[0], Atom::Ptr(12, true, false));
+        r.input.free_addrs[0] = 13;
+        assert_eq!(r.spine_bits().load[0], Atom::Ptr(13, true, false));
+        assert_eq!(r.app_bits().load[0], Atom::Ptr(13, true, false));
+        // A new current-state scope must not retain the old output.
+        r.reg_stm = Register::init(Stm::Special);
+        r.begin_comb();
+        r.input.app_ready = false;
+        assert_eq!(r.addr_consumed(), 0);
+        r.input.app_ready = true;
+        assert_eq!(r.addr_consumed(), 1);
+        assert_eq!(r.spine_bits().load[1], Atom::Ptr(13, false, false));
     }
 }

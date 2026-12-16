@@ -247,6 +247,36 @@ mod successful_fishing_tests {
     }
 
     #[test]
+    fn cached_and_uncached_fishing_match_every_event() {
+        use crate::hardware::common::comb_cache::without_cache;
+        let spark = vec![Atom::Prm(AluOp::Add, false),
+            Atom::Ptr(2, false, false), Atom::Ptr(2, false, false)];
+        let mut cached = setup(spark.clone());
+        let mut reference = setup(spark);
+        for pe in &mut cached.pes { pe.enable_fish_trace(); }
+        for pe in &mut reference.pes { pe.enable_fish_trace(); }
+        let mut saw_proxy = false;
+        for cycle in 0..512 {
+            cached.tick().unwrap();
+            without_cache(|| reference.tick()).unwrap();
+            for (a, b) in cached.pes.iter_mut().zip(reference.pes.iter_mut()) {
+                let events = a.take_fish_trace();
+                saw_proxy |= events.iter().any(|event| event.starts_with("PROXY_INSTALL"));
+                assert_eq!(events, b.take_fish_trace(), "trace at cycle {cycle}");
+                assert_eq!(a.core.dheap.heap_mem.ram, b.core.dheap.heap_mem.ram, "heap at cycle {cycle}");
+                assert_eq!(a.fishing.reservation(), b.fishing.reservation());
+                assert_eq!(a.core.thread_zero_empty(), b.core.thread_zero_empty());
+                assert_eq!(a.fishing.stats.successes_received, b.fishing.stats.successes_received);
+            }
+            if cached.pe(1, 0).fishing.stats.successes_received == 1 {
+                assert!(saw_proxy);
+                return;
+            }
+        }
+        panic!("no fish success");
+    }
+
+    #[test]
     fn tracing_observes_success_without_changing_transfer_timing() {
         let spark = vec![Atom::Prm(AluOp::Add, false),
             Atom::Ptr(2, false, false), Atom::Ptr(2, false, false)];

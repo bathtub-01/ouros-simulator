@@ -155,7 +155,8 @@ pub struct GbgCollector {
     reg_move: Register<u8>,
     reg_work_on: Register<usize>, // to lock the worklist object for marking
     reg_app_idx: Register<usize>,
-    pub reg_monitors: Register<[(bool, App); MAX_THREADS]>,
+    reg_monitors: Register<[(bool, App); MAX_THREADS]>,
+    monitor_dirty: [bool; MAX_THREADS],
     reg_monitor_idx: Register<usize>,
     const_sweep_from: usize,
     const_heap_size: usize,
@@ -195,6 +196,7 @@ impl GbgCollector {
             reg_work_on: Default::default(),
             reg_app_idx: Default::default(),
             reg_monitors: Default::default(),
+            monitor_dirty: [false; MAX_THREADS],
             reg_monitor_idx: Default::default(),
             const_sweep_from: free_from,
             const_heap_size: heap_size,
@@ -346,6 +348,8 @@ impl GbgCollector {
     pub fn addr_out_fire(&self) -> bool {
         self.addr_out_valid() && self.input.addr_out_ready
     }
+
+    pub fn monitors(&self) -> &[(bool, App); MAX_THREADS] { self.reg_monitors.value() }
 
     pub fn get_stat(&self) -> &GbgCollectorStat {
         &self.stat
@@ -759,11 +763,13 @@ impl GbgCollector {
 
 impl HwModule for GbgCollector {
     fn update_local(&mut self) -> Result<(), String> {
+        self.monitor_dirty = [false; MAX_THREADS];
         if *self.reg_collector.value() != CollectorState::Mark {
             // if self.input.monitor_unset_valid {
             //     self.reg_monitors.input[self.input.monitor_unset] = (false, Default::default());
             // }
             if self.input.monitor_big_drf_valid {
+                self.monitor_dirty[self.input.monitor_big_drf_stk] = true;
                 self.reg_monitors.input[self.input.monitor_big_drf_stk] = {
                     let mut app: [Atom; APP_LENGTH] = self.reg_monitors.value()
                         [self.input.monitor_big_drf_stk]
@@ -774,6 +780,7 @@ impl HwModule for GbgCollector {
                 }
             }
             if self.input.monitor_valid {
+                self.monitor_dirty[self.input.monitor_bits.stack_idx as usize] = true;
                 self.reg_monitors.input[self.input.monitor_bits.stack_idx as usize] =
                     (true, self.input.monitor_bits.load.clone());
             }
@@ -1048,7 +1055,16 @@ impl HwModule for GbgCollector {
         self.reg_move.tick()?;
         self.reg_work_on.tick()?;
         self.reg_app_idx.tick()?;
-        self.reg_monitors.tick()?;
+        // Only monitor slots assigned during this edge can differ from
+        // their current values. The input bank is private and all writers
+        // above mark their slots. Preserve full-bank clocking in the oracle.
+        if crate::hardware::common::comb_cache::enabled() {
+            for (idx, dirty) in self.monitor_dirty.iter().enumerate() {
+                if *dirty { self.reg_monitors.commit_slot(idx); }
+            }
+        } else {
+            self.reg_monitors.tick()?;
+        }
         self.reg_monitor_idx.tick()?;
         Ok(())
     }
@@ -1464,5 +1480,32 @@ mod clocked_metadata_collision_tests {
         assert_eq!(gc.spark_reclaim_addr(), None);
         gc.tick().unwrap();
         assert!(gc.allocated(3));
+    }
+}
+
+#[test]
+fn monitor_slot_commits_match_full_bank_clocking() {
+    use crate::hardware::common::comb_cache::without_cache;
+    let mut fast = GbgCollector::new(32, 1, 0.0).init_freelist();
+    let mut reference = GbgCollector::new(32, 1, 0.0).init_freelist();
+    for cycle in 0..12 {
+        for gc in [&mut fast, &mut reference] {
+            // Cover simultaneous writes to distinct slots, same-slot
+            // priority of the spine write, and cycles with no writes.
+            gc.input.monitor_big_drf_valid = cycle % 3 == 0;
+            gc.input.monitor_big_drf_stk = cycle % MAX_THREADS;
+            gc.input.monitor_big_drf_bits = Atom::Ptr(4, false, false);
+            gc.input.monitor_valid = cycle % 3 != 2;
+            let slot = if cycle % 2 == 0 { cycle % MAX_THREADS }
+                       else { (cycle + 1) % MAX_THREADS };
+            gc.input.monitor_bits = ActiveApp {
+                stack_idx: slot as u8,
+                load: [Atom::Int(cycle as i32); APP_LENGTH],
+            };
+        }
+        fast.tick().unwrap();
+        without_cache(|| reference.tick()).unwrap();
+        assert_eq!(fast.monitors(), reference.monitors());
+        assert_eq!(fast.reg_monitors.input, reference.reg_monitors.input);
     }
 }

@@ -16,3 +16,5 @@ pub use stack::Stack;
 
 pub mod ring;
 pub use ring::Ring;
+
+pub mod comb_cache;

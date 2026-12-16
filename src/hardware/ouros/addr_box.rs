@@ -111,9 +111,12 @@ impl AddrBox {
 impl HwModule for AddrBox {
     fn update_local(&mut self) -> Result<(), String> {
         // ============ handle free addrs ===========
+        let mut can_consume = false;
         for i in 0..CONSUMERS {
-            // reg value shifting
-            if self.can_consume(i) {
+            // can_consume(i) is the prefix OR of empty or consumed slots.
+            // Inputs and current register values do not change in this loop.
+            can_consume |= self.addr_fire(i) || !self.addr_regs[i].value().0;
+            if can_consume {
                 if i == CONSUMERS - 1 {
                     self.addr_regs[i]
                         .connect(&(self.input.free_addr_valid, self.input.free_addr_bits));
