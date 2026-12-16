@@ -10,7 +10,7 @@
 
 use crate::hw_module::HwModule;
 
-use super::router::{Router, RouterInput, RouterPortIn, RouterPortOut};
+use super::router::{Port, Router, RouterPortIn, RouterPortOut};
 
 /// Maximum number of nodes along either axis. A packet's destination
 /// coordinates are `u8`, so valid router addresses range from 0 to 255.
@@ -20,34 +20,6 @@ pub const MAX_MESH_DIM: usize = u8::MAX as usize + 1;
 /// `local[y][x]` is the port at coordinates `(x, y)`.
 pub struct NetworkInput<T: Clone + Default> {
     pub local: Vec<Vec<RouterPortIn<T>>>,
-}
-
-struct RouterOutputs<T: Clone + Default> {
-    north: RouterPortOut<T>,
-    south: RouterPortOut<T>,
-    west: RouterPortOut<T>,
-    east: RouterPortOut<T>,
-}
-
-impl<T: Clone + Default> RouterOutputs<T> {
-    fn from_router(router: &Router<T>) -> Self {
-        Self {
-            north: router.north_out(),
-            south: router.south_out(),
-            west: router.west_out(),
-            east: router.east_out(),
-        }
-    }
-}
-
-/// Convert a neighbor's output bundle to the input bundle on this side of
-/// the link. The `ready` signal travels in the opposite direction to `valid`.
-fn connect<T: Clone + Default>(other: &RouterPortOut<T>) -> RouterPortIn<T> {
-    RouterPortIn {
-        in_valid: other.out_valid,
-        in_bits: other.out_bits.clone(),
-        out_ready: other.in_ready,
-    }
 }
 
 /// A synchronous `width` × `height` mesh of packet routers.
@@ -115,16 +87,10 @@ impl<T: Clone + Default> Network<T> {
 
 impl<T: Clone + Default> HwModule for Network<T> {
     fn update_local(&mut self) -> Result<(), String> {
-        // This phase only wires inputs for the child routers. In particular,
-        // do not call their `update_local` methods here: each child's `tick()`
-        // will perform its own local update before ticking its children.
-        // Snapshot every link output before assigning any router inputs.
-        let outputs: Vec<_> = self
-            .routers
-            .iter()
-            .map(RouterOutputs::from_router)
-            .collect();
-
+        // Validate and wire all local inputs, then connect each undirected
+        // link once. No router advances until ALL inputs are assigned.
+        // Router outputs depend only on clocked FIFO/arbiter state, not on
+        // its input wires, so no packet snapshot vector is necessary.
         for y in 0..self.height {
             for x in 0..self.width {
                 let local = &self.input.local[y][x];
@@ -137,35 +103,28 @@ impl<T: Clone + Default> HwModule for Network<T> {
                         local.in_bits.dest, self.width, self.height
                     ));
                 }
+                self.routers[y * self.width + x].wire_local(local);
+            }
+        }
 
-                let idx = y * self.width + x;
-                self.routers[idx].input = RouterInput {
-                    north: if y + 1 < self.height {
-                        connect(&outputs[(y + 1) * self.width + x].south)
-                    } else {
-                        RouterPortIn::default()
-                    },
-                    south: if y > 0 {
-                        connect(&outputs[(y - 1) * self.width + x].north)
-                    } else {
-                        RouterPortIn::default()
-                    },
-                    west: if x > 0 {
-                        connect(&outputs[y * self.width + x - 1].east)
-                    } else {
-                        RouterPortIn::default()
-                    },
-                    east: if x + 1 < self.width {
-                        connect(&outputs[y * self.width + x + 1].west)
-                    } else {
-                        RouterPortIn::default()
-                    },
-                    local: RouterPortIn {
-                        in_valid: local.in_valid,
-                        in_bits: local.in_bits.clone(),
-                        out_ready: local.out_ready,
-                    },
-                };
+        // split_at_mut proves each pair is disjoint, with no unsafe or
+        // interior mutability. Both directions read the same old state.
+        // Perimeter ports stay at their constructor defaults forever.
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let i = y * self.width + x;
+                if x + 1 < self.width {
+                    let (left, right) = self.routers.split_at_mut(i + 1);
+                    let (a, b) = (&mut left[i], &mut right[0]);
+                    a.wire_from(Port::East, b, Port::West);
+                    b.wire_from(Port::West, a, Port::East);
+                }
+                if y + 1 < self.height {
+                    let (lower, upper) = self.routers.split_at_mut(i + self.width);
+                    let (a, b) = (&mut lower[i], &mut upper[0]);
+                    a.wire_from(Port::North, b, Port::South);
+                    b.wire_from(Port::South, a, Port::North);
+                }
             }
         }
 
@@ -173,7 +132,7 @@ impl<T: Clone + Default> HwModule for Network<T> {
     }
 
     fn tick_children(&mut self) -> Result<(), String> {
-        // All inter-router signals were captured by update_local before this
+        // All inter-router inputs were assigned by update_local before this
         // loop, so advancing routers sequentially does not change the inputs
         // sampled by any other router during this clock cycle.
         for (idx, router) in self.routers.iter_mut().enumerate() {
@@ -395,4 +354,166 @@ fn blocked_router_output_retains_packet_when_new_contender_arrives() {
         mesh.tick().unwrap();
     }
     assert_eq!(received, vec![11, 22]);
+}
+
+#[cfg(test)]
+mod optimisation_tests {
+    use super::*;
+    use super::super::router::{reference, Packet, RouterInput};
+
+    // Independent historical wiring schedule and router implementation.
+    // Reference snapshots every cardinal output BEFORE setting any input.
+    struct OldMesh<T: Clone + Default> {
+        width: usize,
+        height: usize,
+        routers: Vec<reference::Router<T>>,
+    }
+
+    impl<T: Clone + Default> OldMesh<T> {
+        fn new(width: usize, height: usize) -> Self {
+            let routers = (0..height).flat_map(|y| {
+                (0..width).map(move |x| reference::Router::new(x as u8, y as u8))
+            }).collect();
+            Self { width, height, routers }
+        }
+
+        fn tick(&mut self, local: &NetworkInput<T>) {
+            let outputs: Vec<_> = self.routers.iter().map(|r| {
+                [r.north_out(), r.south_out(), r.west_out(), r.east_out()]
+            }).collect();
+            let connect = |port: &RouterPortOut<T>| RouterPortIn {
+                in_valid: port.out_valid,
+                in_bits: port.out_bits.clone(),
+                out_ready: port.in_ready,
+            };
+            let w = self.width;
+            for y in 0..self.height {
+                for x in 0..w {
+                    let i = y * w + x;
+                    let l = &local.local[y][x];
+                    self.routers[i].input = RouterInput {
+                        north: if y + 1 < self.height { connect(&outputs[i + w][1]) } else { Default::default() },
+                        south: if y > 0 { connect(&outputs[i - w][0]) } else { Default::default() },
+                        west: if x > 0 { connect(&outputs[i - 1][3]) } else { Default::default() },
+                        east: if x + 1 < w { connect(&outputs[i + 1][2]) } else { Default::default() },
+                        local: RouterPortIn { in_valid: l.in_valid, in_bits: l.in_bits.clone(), out_ready: l.out_ready },
+                    };
+                }
+            }
+            crate::hardware::common::comb_cache::without_cache(|| {
+                for router in &mut self.routers { router.tick().unwrap(); }
+            });
+        }
+    }
+
+    fn assert_ports_match<T: Clone + Default + PartialEq + std::fmt::Debug>(
+        new: &Network<T>, old: &OldMesh<T>, cycle: usize,
+    ) {
+        for (i, (a, b)) in new.routers.iter().zip(&old.routers).enumerate() {
+            let actual = [a.north_out(), a.south_out(), a.west_out(), a.east_out(), a.local_out()];
+            let expected = [b.north_out(), b.south_out(), b.west_out(), b.east_out(), b.local_out()];
+            for (p, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a.in_ready, b.in_ready, "cycle {cycle}, router {i}, port {p}: ready");
+                assert_eq!(a.out_valid, b.out_valid, "cycle {cycle}, router {i}, port {p}: valid");
+                if a.out_valid {
+                    assert_eq!(a.out_bits.source, b.out_bits.source);
+                    assert_eq!(a.out_bits.dest, b.out_bits.dest);
+                    assert_eq!(a.out_bits.load, b.out_bits.load,
+                        "cycle {cycle}, router {i}, port {p}: payload");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn optimised_mesh_matches_old_mesh_every_edge() {
+        // Wide payloads approximate the packed App traffic. Exercise both
+        // degenerate dimensions and a rectangular mesh with contention.
+        for (w, h) in [(1, 1), (1, 5), (5, 1), (4, 3), (8, 8)] {
+            let mut net = Network::<[u64; 8]>::new(w, h);
+            let mut old = OldMesh::<[u64; 8]>::new(w, h);
+            let mut rng = 0x7e95_12ba_317c_8b45u64;
+            let mut rand = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let mut pending: Vec<Option<Packet<[u64; 8]>>> = (0..w*h).map(|_| None).collect();
+            let mut id = 0u64;
+            let mut injected = 0usize;
+            let mut delivered = 0usize;
+            assert_ports_match(&net, &old, 0);
+            for cycle in 0..2000 {
+                let drain = cycle >= 500;
+                for i in 0..w*h {
+                    let (x, y) = (i % w, i / w);
+                    let out = net.local_out(x, y);
+                    if !drain && pending[i].is_none() && rand() % 4 != 0 {
+                        let dst = if rand() % 2 == 0 { (w / 2, h / 2) }
+                            else { ((rand() as usize) % w, (rand() as usize) % h) };
+                        id += 1;
+                        pending[i] = Some(Packet {
+                            source: (x as u8, y as u8), dest: (dst.0 as u8, dst.1 as u8),
+                            load: std::array::from_fn(|j| id.wrapping_mul(31).wrapping_add(j as u64)),
+                        });
+                    }
+                    let port = &mut net.input.local[y][x];
+                    port.out_ready = drain || rand() % 5 == 0;
+                    if out.out_valid && port.out_ready { delivered += 1; }
+                    port.in_valid = pending[i].is_some();
+                    if let Some(packet) = &pending[i] { port.in_bits = packet.clone(); }
+                    if port.in_valid && out.in_ready {
+                        pending[i] = None;
+                        injected += 1;
+                    }
+                }
+                old.tick(&net.input);
+                net.tick().unwrap();
+                assert_ports_match(&net, &old, cycle + 1);
+                if drain && injected == delivered && pending.iter().all(Option::is_none) { break; }
+            }
+            assert!(pending.iter().all(Option::is_none));
+            assert_eq!(injected, id as usize);
+            assert_eq!(delivered, injected, "mesh {w}x{h} failed to drain");
+        }
+    }
+
+    #[test]
+    fn idle_network_does_not_clone_payloads() {
+        use std::{cell::Cell, rc::Rc};
+        #[derive(Default)]
+        struct Counted(Option<Rc<Cell<usize>>>);
+        impl Clone for Counted {
+            fn clone(&self) -> Self {
+                if let Some(count) = &self.0 { count.set(count.get() + 1); }
+                Self(self.0.clone())
+            }
+        }
+        let count = Rc::new(Cell::new(0));
+        let mut net = Network::<Counted>::new(4, 4);
+        // Invalid inputs deliberately hold nontrivial stale payloads.
+        for row in &mut net.input.local {
+            for port in row { port.in_bits.load = Counted(Some(count.clone())); }
+        }
+        for _ in 0..100 { net.tick().unwrap(); }
+        assert_eq!(count.get(), 0);
+        // Transfer a packet, then verify stale input/link payloads are not
+        // copied again once traffic has drained.
+        net.input.local[0][0].in_bits.dest = (3, 3);
+        net.input.local[0][0].in_valid = true;
+        net.input.local[3][3].out_ready = true;
+        net.tick().unwrap();
+        net.input.local[0][0].in_valid = false;
+        let mut delivered = 0;
+        for _ in 0..30 {
+            if net.local_out(3, 3).out_valid { delivered += 1; }
+            net.tick().unwrap();
+        }
+        assert_eq!(delivered, 1);
+        assert!(count.get() > 0);
+        let after = count.get();
+        for _ in 0..100 { net.tick().unwrap(); }
+        assert_eq!(count.get(), after);
+    }
 }
